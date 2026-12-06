@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Compiler</title>
+<style>
+  :root {
+    --bg: #1e1e1e;
+    --panel: #252526;
+    --border: #3c3c3c;
+    --text: #d4d4d4;
+    --muted: #8b8b8b;
+    --accent: #3fb68b;
+    --error: #f28b82;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+
+  /* Top bar */
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 600; margin-right: auto; }
+  select, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+  }
+  button { cursor: pointer; }
+  button.run {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #0b2a1f;
+    font-weight: 600;
+  }
+  button.run:disabled { opacity: .6; cursor: wait; }
+  select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Editor + output */
+  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #editor { flex: 1; min-height: 0; }
+  .output-wrap {
+    height: 30%;
+    min-height: 120px;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .output-title {
+    display: flex;
+    justify-content: space-between;
+    padding: 6px 14px;
+    font-size: 13px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+  }
+  .output-title button { padding: 0 8px; font-size: 12px; }
+  #output {
+    flex: 1;
+    margin: 0;
+    padding: 10px 14px;
+    overflow: auto;
+    font: 13px/1.5 Consolas, "Courier New", monospace;
+    white-space: pre-wrap;
+  }
+  #output.error { color: var(--error); }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="brand">My Compiler</span>
+  <span class="hint">Ctrl + Enter to run</span>
+  <select id="language" aria-label="Language">
+    <option value="java">Java</option>
+    <option value="python">Python</option>
+  </select>
+  <button id="runBtn" class="run">Run</button>
+</header>
+
+<main>
+  <div id="editor"></div>
+  <section class="output-wrap">
+    <div class="output-title">
+      <span>Output</span>
+      <button id="clearBtn">Clear</button>
+    </div>
+    <pre id="output">Press Run to see the output here.</pre>
+  </section>
+</main>
+
+<!-- Monaco Editor (the editor engine inside VS Code) -->
+<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+<script>
+  // Where our Spring Boot backend will live (we build this in Piece 2)
+  const API_URL = "http://localhost:8080/api/run";
+
+  // Starter code for each language
+  const TEMPLATES = {
+    java: `public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, world!");
+    }
+}`,
+    python: `print("Hello, world!")`
+  };
+
+  const languageSelect = document.getElementById("language");
+  const runBtn = document.getElementById("runBtn");
+  const clearBtn = document.getElementById("clearBtn");
+  const output = document.getElementById("output");
+
+  let editor;
+
+  require.config({ paths: { vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs" } });
+
+  require(["vs/editor/editor.main"], function () {
+    editor = monaco.editor.create(document.getElementById("editor"), {
+      value: TEMPLATES.java,
+      language: "java",
+      theme: "vs-dark",
+      fontSize: 15,
+      minimap: { enabled: false },
+      automaticLayout: true,   // resizes with the window
+      scrollBeyondLastLine: false
+    });
+
+    // Ctrl + Enter runs the code
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
+  });
+
+  // Switching language: change highlighting and load that language's template
+  languageSelect.addEventListener("change", () => {
+    const lang = languageSelect.value;
+    monaco.editor.setModelLanguage(editor.getModel(), lang);
+    editor.setValue(TEMPLATES[lang]);
+  });
+
+  function showOutput(text, isError = false) {
+    output.textContent = text;
+    output.classList.toggle("error", isError);
+  }
+
+  async function runCode() {
+    runBtn.disabled = true;
+    showOutput("Running...");
+
+    try {
+      const response = await fetch(API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          language: languageSelect.value,
+          code: editor.getValue()
+        })
+      });
+      const result = await response.json();
+      showOutput(result.output ?? JSON.stringify(result), !!result.error);
+    } catch (err) {
+      // Expected for now: the backend does not exist yet
+      showOutput("Could not reach the backend yet.\nThat is normal for Piece 1. We build it in Piece 2.", true);
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  runBtn.addEventListener("click", runCode);
+  clearBtn.addEventListener("click", () => showOutput(""));
+</script>
+</body>
+</html>
