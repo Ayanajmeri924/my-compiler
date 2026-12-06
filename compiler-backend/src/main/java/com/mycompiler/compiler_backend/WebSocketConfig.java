@@ -11,15 +11,18 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 @EnableWebSocket
 public class WebSocketConfig implements WebSocketConfigurer {
 
-    private final RoomSocketHandler handler;
+    private final RoomSocketHandler roomHandler;
+    private final RunSocketHandler runHandler;
 
-    public WebSocketConfig(RoomSocketHandler handler) {
-        this.handler = handler;
+    public WebSocketConfig(RoomSocketHandler roomHandler, RunSocketHandler runHandler) {
+        this.roomHandler = roomHandler;
+        this.runHandler = runHandler;
     }
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        registry.addHandler(handler, "/ws").setAllowedOrigins("*");   // tighten later
+        registry.addHandler(roomHandler, "/ws").setAllowedOrigins("*");       // tighten later
+        registry.addHandler(runHandler, "/run-ws").setAllowedOrigins("*");    // tighten later
     }
 
     // Allow messages up to 512 KB (the default is only 8 KB)

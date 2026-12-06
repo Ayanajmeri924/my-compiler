@@ -13,8 +13,9 @@ public class RunController {
         this.executionService = executionService;
     }
 
-    @PostMapping("/run")
-    public RunResponse run(@RequestBody RunRequest request) {
-        return executionService.execute(request.entry(), request.files(), request.stdin());
+    // Step 1 of a run: check the files, prepare everything, hand back a run id
+    @PostMapping("/run/start")
+    public StartResponse start(@RequestBody RunRequest request) {
+        return executionService.prepare(request.entry(), request.files());
     }
 }

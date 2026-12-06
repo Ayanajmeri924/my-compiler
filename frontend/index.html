@@ -152,23 +152,26 @@
     #output.error { color: var(--error); }
     .hint { color: var(--muted); font-size: 13px; }
 
-    /* Input box (left) and output (right) */
-    .io { flex: 1; display: flex; min-height: 0; }
-    .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-    .pane:first-child { width: 35%; border-right: 1px solid var(--border); }
-    .pane:last-child { flex: 1; }
-    #stdin {
-      flex: 1;
-      min-height: 0;
-      margin: 0;
-      padding: 10px 14px;
-      resize: none;
-      border: none;
-      background: var(--bg);
-      color: var(--text);
-      font: 13px/1.5 Consolas, "Courier New", monospace;
+    /* Terminal: output on top, one input line at the bottom */
+    .output-title .actions { display: flex; gap: 6px; }
+    .term-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-top: 1px solid var(--border);
+      font: 13px Consolas, "Courier New", monospace;
     }
-    #stdin:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    #termInput {
+      flex: 1;
+      padding: 4px 8px;
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    #termInput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
     @media (max-width: 700px) { #sidebar { width: 140px; } }
   </style>
@@ -203,21 +206,19 @@
     </div>
 
     <section class="output-wrap">
-      <div class="io">
-        <div class="pane">
-          <div class="output-title">
-            <span>Input (one value per line)</span>
-          </div>
-          <textarea id="stdin" spellcheck="false" aria-label="Program input"
-                    placeholder="If your program reads input (Scanner, input()), type it here before pressing Run."></textarea>
-        </div>
-        <div class="pane">
-          <div class="output-title">
-            <span>Output (Ctrl + Enter runs the file you have open)</span>
-            <button id="clearBtn">Clear</button>
-          </div>
-          <pre id="output">Press Run to see the output here.</pre>
-        </div>
+      <div class="output-title">
+        <span>Terminal (Ctrl + Enter runs the file you have open)</span>
+        <span class="actions">
+          <button id="stopBtn" hidden>Stop</button>
+          <button id="clearBtn">Clear</button>
+        </span>
+      </div>
+      <pre id="output">Press Run to see the output here.</pre>
+      <div id="termRow" class="term-row" hidden>
+        <span aria-hidden="true">&gt;</span>
+        <input id="termInput" type="text" autocomplete="off" spellcheck="false"
+               aria-label="Type input for the program, then press Enter"
+               placeholder="When the program asks for input, type here and press Enter (Ctrl + D ends input)">
       </div>
     </section>
   </main>
@@ -229,6 +230,7 @@
   // Where our Spring Boot backend lives
   const API_BASE = "http://localhost:8080/api";
   const WS_URL = "ws://localhost:8080/ws";
+  const RUN_WS_URL = "ws://localhost:8080/run-ws";
 
   const MAIN_TEMPLATE = `public class Main {
     public static void main(String[] args) {
@@ -244,7 +246,9 @@
   const runBtn = document.getElementById("runBtn");
   const clearBtn = document.getElementById("clearBtn");
   const output = document.getElementById("output");
-  const stdinEl = document.getElementById("stdin");
+  const stopBtn = document.getElementById("stopBtn");
+  const termRow = document.getElementById("termRow");
+  const termInput = document.getElementById("termInput");
   const createRoomBtn = document.getElementById("createRoomBtn");
   const copyLinkBtn = document.getElementById("copyLinkBtn");
   const newFileBtn = document.getElementById("newFileBtn");
@@ -437,35 +441,114 @@
     output.classList.toggle("error", isError);
   }
 
-  // Sends ALL files, and says which one to start from
+  // How a run works now:
+  //  1. We send ALL files to the backend, which prepares the run and gives back a run id.
+  //  2. We open a live connection for that run. The program's output streams in as it prints,
+  //     and every line we type in the terminal is sent to the program's input.
+  let runSocket = null;
+
+  function appendOutput(text) {
+    output.appendChild(document.createTextNode(text));
+    output.scrollTop = output.scrollHeight;
+  }
+
+  function setRunning(isRunning) {
+    stopBtn.hidden = !isRunning;
+    termRow.hidden = !isRunning;
+  }
+
   async function runCode() {
     if (!activeFile) return;
+
+    // Starting a new run stops the previous one
+    if (runSocket) {
+      const old = runSocket;
+      runSocket = null;
+      old.close();
+    }
+
     runBtn.disabled = true;
-    showOutput("Running...");
+    showOutput("");
 
     try {
-      const response = await fetch(`${API_BASE}/run`, {
+      const response = await fetch(`${API_BASE}/run/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           entry: activeFile,
-          files: [...files].map(([name, model]) => ({ name, content: model.getValue() })),
-          stdin: stdinEl.value
+          files: [...files].map(([name, model]) => ({ name, content: model.getValue() }))
         })
       });
       const result = await response.json();
-      showOutput(result.output ?? JSON.stringify(result), !!result.error);
+      if (result.error) {
+        showOutput(result.error, true);
+        setRunning(false);
+        return;
+      }
+      openRunSocket(result.runId);
     } catch (err) {
       showOutput("Could not reach the backend. Is it running on port 8080?", true);
+      setRunning(false);
     } finally {
       runBtn.disabled = false;
     }
   }
 
-  runBtn.addEventListener("click", runCode);
-  stdinEl.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") runCode();
+  // Messages are plain text again:  out|<text the program printed>   exit|<exit code>
+  function openRunSocket(runId) {
+    const ws = new WebSocket(`${RUN_WS_URL}?id=${encodeURIComponent(runId)}`);
+    runSocket = ws;
+    setRunning(true);
+
+    ws.onmessage = (event) => {
+      if (ws !== runSocket) return;   // ignore a run we already replaced
+
+      const i = event.data.indexOf("|");
+      const type = event.data.slice(0, i);
+      const payload = event.data.slice(i + 1);
+
+      if (type === "out") {
+        appendOutput(payload);
+        // Output that stops without a new line looks like a prompt ("Enter your name: "):
+        // jump to the input line so the user can answer right away
+        if (!payload.endsWith("\n")) termInput.focus();
+      } else if (type === "exit") {
+        appendOutput(`\n[Program finished with exit code ${payload}]\n`);
+      }
+    };
+
+    ws.onclose = () => {
+      if (ws === runSocket) {
+        runSocket = null;
+        setRunning(false);
+      }
+    };
+
+    ws.onerror = () => {
+      if (ws === runSocket) appendOutput("\n[Lost connection to the backend]\n");
+    };
+  }
+
+  // The input line at the bottom of the terminal
+  termInput.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      runCode();
+    } else if (e.ctrlKey && e.key.toLowerCase() === "d") {
+      e.preventDefault();   // Ctrl + D means "no more input"
+      if (runSocket && runSocket.readyState === WebSocket.OPEN) runSocket.send("eof|");
+    } else if (e.key === "Enter") {
+      if (!runSocket || runSocket.readyState !== WebSocket.OPEN) return;
+      runSocket.send("in|" + termInput.value);
+      appendOutput(termInput.value + "\n");   // show what we typed, like a real terminal
+      termInput.value = "";
+    }
   });
+
+  stopBtn.addEventListener("click", () => {
+    if (runSocket && runSocket.readyState === WebSocket.OPEN) runSocket.send("stop|");
+  });
+
+  runBtn.addEventListener("click", runCode);
   clearBtn.addEventListener("click", () => showOutput(""));
 
   /* ---------- Rooms ---------- */
