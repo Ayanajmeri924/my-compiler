@@ -63,9 +63,23 @@
       font-size: 14px;
     }
 
-    /* Editor + output */
+    /* Editor + status bar + output */
     main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
     #editor { flex: 1; min-height: 0; }
+
+    /* Who is in the room, and who is typing */
+    #statusbar {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 4px 14px;
+      font-size: 13px;
+      color: var(--muted);
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    #typing { color: var(--accent); }
+
     .output-wrap {
       height: 30%;
       min-height: 120px;
@@ -113,6 +127,12 @@
 
 <main>
   <div id="editor"></div>
+
+  <div id="statusbar" hidden>
+    <span id="users"></span>
+    <span id="typing"></span>
+  </div>
+
   <section class="output-wrap">
     <div class="output-title">
       <span>Output (Ctrl + Enter to run)</span>
@@ -127,6 +147,7 @@
 <script>
   // Where our Spring Boot backend lives
   const API_BASE = "http://localhost:8080/api";
+  const WS_URL = "ws://localhost:8080/ws";
 
   // Starter code for each language
   const TEMPLATES = {
@@ -146,11 +167,15 @@
   const copyLinkBtn = document.getElementById("copyLinkBtn");
   const roomInfo = document.getElementById("roomInfo");
   const banner = document.getElementById("banner");
+  const statusbar = document.getElementById("statusbar");
+  const usersEl = document.getElementById("users");
+  const typingEl = document.getElementById("typing");
 
   // The room id comes from the link: index.html?room=abc123
   const roomId = new URLSearchParams(location.search).get("room");
   let nickname = null;
   let editor;
+  let socket = null;
 
   /* ---------- Editor ---------- */
 
@@ -168,6 +193,9 @@
     });
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
+
+    // Every edit tells the room "I am typing"
+    editor.onDidChangeModelContent(sendTyping);
   });
 
   languageSelect.addEventListener("change", () => {
@@ -236,7 +264,7 @@
     }
   });
 
-  // When the page opens with ?room=..., check the room exists and ask for a nickname
+  // When the page opens with ?room=..., check the room exists, ask for a nickname, then connect
   async function joinRoom() {
     if (!roomId) return;   // no room in the link: normal solo mode
 
@@ -259,6 +287,72 @@
     roomInfo.hidden = false;
     copyLinkBtn.hidden = false;
     createRoomBtn.hidden = true;
+    statusbar.hidden = false;
+
+    connectSocket();
+  }
+
+  /* ---------- Live connection (WebSocket) ---------- */
+
+  // Messages are plain text in the form  type|payload
+  //   server -> us:  users|Ayan,Sam      (who is in the room)
+  //                  typing|Sam          (Sam just typed something)
+  //   us -> server:  typing|
+  function connectSocket() {
+    socket = new WebSocket(
+      `${WS_URL}?room=${encodeURIComponent(roomId)}&nick=${encodeURIComponent(nickname)}`
+    );
+
+    socket.onmessage = (event) => {
+      const i = event.data.indexOf("|");
+      const type = event.data.slice(0, i);
+      const payload = event.data.slice(i + 1);
+
+      if (type === "users") showUsers(payload.split(","));
+      else if (type === "typing") showTyping(payload);
+    };
+
+    socket.onclose = () => {
+      showBanner("Disconnected from the room. Refresh the page to reconnect.");
+      usersEl.textContent = "";
+      typingEl.textContent = "";
+    };
+  }
+
+  function showUsers(names) {
+    const labels = names.map((n) => (n === nickname ? `${n} (you)` : n));
+    usersEl.textContent = "In room: " + labels.join(", ");
+  }
+
+  // Typing indicator: remember who typed recently, forget them after 2 seconds of silence
+  const typingTimers = new Map();   // nickname -> timeout id
+
+  function showTyping(name) {
+    clearTimeout(typingTimers.get(name));
+    typingTimers.set(name, setTimeout(() => {
+      typingTimers.delete(name);
+      renderTyping();
+    }, 2000));
+    renderTyping();
+  }
+
+  function renderTyping() {
+    const names = [...typingTimers.keys()];
+    if (names.length === 0) {
+      typingEl.textContent = "";
+    } else {
+      typingEl.textContent = names.join(", ") + (names.length === 1 ? " is typing..." : " are typing...");
+    }
+  }
+
+  // Tell the room we are typing, but at most once per second
+  let lastTypingSent = 0;
+  function sendTyping() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    if (now - lastTypingSent < 1000) return;
+    lastTypingSent = now;
+    socket.send("typing|");
   }
 
   joinRoom();
