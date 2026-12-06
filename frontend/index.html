@@ -194,7 +194,8 @@
       fontSize: 15,
       minimap: { enabled: false },
       automaticLayout: true,
-      scrollBeyondLastLine: false
+      scrollBeyondLastLine: false,
+      padding: { top: 22 }   // room above line 1 for other people's name tags
     });
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
@@ -205,6 +206,9 @@
       sendTyping();
       send("code|" + editor.getValue());
     });
+
+    // Every cursor move or selection: tell the room where we are
+    editor.onDidChangeCursorSelection(scheduleCursor);
 
     // If the room's code arrived while the editor was still loading, apply it now
     if (pendingLang !== null) applyRemoteLanguage(pendingLang);
@@ -309,11 +313,12 @@
   /* ---------- Live connection (WebSocket) ---------- */
 
   // Messages are plain text in the form  type|payload
-  //   server -> us:  users|Ayan,Sam      (who is in the room)
-  //                  typing|Sam          (Sam just typed something)
-  //                  code|<full code>    (someone changed the code)
-  //                  lang|python         (someone changed the language)
-  //   us -> server:  typing|   code|<full code>   lang|<language>
+  //   server -> us:  users|Ayan,Sam              (who is in the room)
+  //                  typing|Sam                  (Sam just typed something)
+  //                  code|<full code>            (someone changed the code)
+  //                  lang|python                 (someone changed the language)
+  //                  cursor|Sam|line,col,line,col (where Sam's cursor and selection are)
+  //   us -> server:  typing|   code|<full code>   lang|<language>   cursor|line,col,line,col
   function connectSocket() {
     socket = new WebSocket(
       `${WS_URL}?room=${encodeURIComponent(roomId)}&nick=${encodeURIComponent(nickname)}`
@@ -328,6 +333,10 @@
       else if (type === "typing") showTyping(payload);
       else if (type === "code") applyRemoteCode(payload);
       else if (type === "lang") applyRemoteLanguage(payload);
+      else if (type === "cursor") {
+        const j = payload.indexOf("|");
+        showRemoteCursor(payload.slice(0, j), payload.slice(j + 1));
+      }
     };
 
     socket.onclose = () => {
@@ -364,11 +373,108 @@
     monaco.editor.setModelLanguage(editor.getModel(), lang);
   }
 
+  /* ---------- Other people's cursors (name tags) ---------- */
+
+  const COLORS = ["#f28b82", "#fbbc04", "#5bd18b", "#4fc3f7", "#c58af9", "#ff8a65"];
+  const remoteUsers = new Map();   // nickname -> { id, decorations }
+  let nextUserId = 0;
+
+  // One <style> element holds a few CSS rules per person: caret, selection colour, name tag
+  const cursorStyles = document.createElement("style");
+  document.head.appendChild(cursorStyles);
+
+  function getRemoteUser(nick) {
+    let user = remoteUsers.get(nick);
+    if (user) return user;
+
+    const id = nextUserId++;
+    const color = COLORS[id % COLORS.length];
+    const safeName = nick.replace(/[\\"]/g, "\\$&");   // keep the name safe inside CSS
+
+    cursorStyles.textContent += `
+      .rc-${id}-sel { background: ${color}44; }
+      .rc-${id}-head {
+        position: absolute;
+        height: 100%;
+        border-left: 2px solid ${color};
+        box-sizing: border-box;
+      }
+      .rc-${id}-head::after {
+        content: "${safeName}";
+        position: absolute;
+        left: -2px;
+        bottom: 100%;
+        padding: 0 5px;
+        background: ${color};
+        color: #111;
+        font: 600 11px/1.4 system-ui, sans-serif;
+        border-radius: 3px 3px 3px 0;
+        white-space: nowrap;
+        pointer-events: none;
+        z-index: 10;
+      }
+    `;
+
+    user = { id, decorations: editor.createDecorationsCollection([]) };
+    remoteUsers.set(nick, user);
+    return user;
+  }
+
+  // payload looks like "line,col,startLine,startCol"  (cursor position, then where the selection started)
+  function showRemoteCursor(nick, payload) {
+    if (!editor || nick === nickname) return;
+
+    const n = payload.split(",").map(Number);
+    if (n.length !== 4 || n.some((x) => !Number.isInteger(x) || x < 1)) return;
+    const [line, col, startLine, startCol] = n;
+
+    const user = getRemoteUser(nick);
+    const decorations = [{
+      range: new monaco.Range(line, col, line, col),
+      options: { afterContentClassName: `rc-${user.id}-head` }
+    }];
+
+    if (line !== startLine || col !== startCol) {
+      decorations.push({
+        range: new monaco.Range(startLine, startCol, line, col),
+        options: { className: `rc-${user.id}-sel` }
+      });
+    }
+    user.decorations.set(decorations);
+  }
+
+  // Send our own cursor, at most about 16 times per second
+  let cursorTimer = null;
+  function scheduleCursor() {
+    if (cursorTimer) return;
+    cursorTimer = setTimeout(() => {
+      cursorTimer = null;
+      sendCursor();
+    }, 60);
+  }
+
+  function sendCursor() {
+    if (!editor) return;
+    const s = editor.getSelection();
+    send(`cursor|${s.positionLineNumber},${s.positionColumn},${s.selectionStartLineNumber},${s.selectionStartColumn}`);
+  }
+
   /* ---------- Presence and typing tag ---------- */
 
   function showUsers(names) {
     const labels = names.map((n) => (n === nickname ? `${n} (you)` : n));
     usersEl.textContent = "In room: " + labels.join(", ");
+
+    // Remove the cursor of anyone who left
+    for (const [nick, user] of remoteUsers) {
+      if (!names.includes(nick)) {
+        user.decorations.clear();
+        remoteUsers.delete(nick);
+      }
+    }
+
+    // Someone joined or left, so send our position again: newcomers see us right away
+    sendCursor();
   }
 
   // Remember who typed recently, forget them after 2 seconds of silence

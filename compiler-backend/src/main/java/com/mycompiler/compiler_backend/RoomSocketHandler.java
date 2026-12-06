@@ -79,6 +79,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 roomLanguage.put(roomId, payload);
                 broadcast(roomId, "lang|" + payload, session);
             }
+            case "cursor" -> {
+                String nick = (String) session.getAttributes().get("nick");
+                broadcast(roomId, "cursor|" + nick + "|" + payload, session);   // everyone except the sender
+            }
             default -> { }   // ignore unknown messages
         }
     }
