@@ -15,6 +15,5 @@ public class RunController {
 
     @PostMapping("/run")
     public RunResponse run(@RequestBody RunRequest request) {
-        return executionService.execute(request.language(), request.code());
-    }
+        return executionService.execute(request.entry(), request.files());    }
 }

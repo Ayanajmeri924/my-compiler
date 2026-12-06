@@ -11,22 +11,27 @@ import org.springframework.web.util.UriUtils;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Component
 public class RoomSocketHandler extends TextWebSocketHandler {
+
+    private static final int MAX_FILES = 20;
+    private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
     private final RoomService roomService;
 
     // room id -> the live connections inside that room
     private final Map<String, Set<WebSocketSession>> rooms = new ConcurrentHashMap<>();
 
-    // room id -> latest code and language, so people who join late get them
-    private final Map<String, String> roomCode = new ConcurrentHashMap<>();
-    private final Map<String, String> roomLanguage = new ConcurrentHashMap<>();
+    // room id -> its files (file name -> text), kept so people who join late get them
+    private final Map<String, Map<String, String>> roomFiles = new ConcurrentHashMap<>();
 
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
@@ -47,11 +52,15 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         session.getAttributes().put("nick", nick);
         rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
 
-        // Give the newcomer the room's current language and code
-        String lang = roomLanguage.get(roomId);
-        if (lang != null) send(session, "lang|" + lang);
-        String code = roomCode.get(roomId);
-        if (code != null) send(session, "code|" + code);
+        // Send the newcomer the list of files, then the text of each one
+        Map<String, String> files = roomFiles.computeIfAbsent(roomId,
+                k -> Collections.synchronizedMap(new LinkedHashMap<>()));
+        Map<String, String> snapshot;
+        synchronized (files) {
+            snapshot = new LinkedHashMap<>(files);
+        }
+        send(session, "files|" + String.join(",", snapshot.keySet()));
+        snapshot.forEach((name, text) -> send(session, "code|" + name + "|" + text));
 
         broadcastUsers(roomId);
     }
@@ -69,19 +78,33 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         switch (type) {
             case "typing" -> {
                 String nick = (String) session.getAttributes().get("nick");
-                broadcast(roomId, "typing|" + nick, session);   // everyone except the sender
-            }
-            case "code" -> {
-                roomCode.put(roomId, payload);
-                broadcast(roomId, "code|" + payload, session);
-            }
-            case "lang" -> {
-                roomLanguage.put(roomId, payload);
-                broadcast(roomId, "lang|" + payload, session);
+                broadcast(roomId, "typing|" + nick, session);
             }
             case "cursor" -> {
                 String nick = (String) session.getAttributes().get("nick");
-                broadcast(roomId, "cursor|" + nick + "|" + payload, session);   // everyone except the sender
+                broadcast(roomId, "cursor|" + nick + "|" + payload, session);
+            }
+            case "code" -> {
+                // payload = fileName|text   (a new file name creates the file)
+                int bar = payload.indexOf('|');
+                if (bar < 0) return;
+                String name = payload.substring(0, bar);
+                String text = payload.substring(bar + 1);
+                if (!FILE_NAME.matcher(name).matches()) return;
+
+                Map<String, String> files = roomFiles.computeIfAbsent(roomId,
+                        k -> Collections.synchronizedMap(new LinkedHashMap<>()));
+                if (!files.containsKey(name) && files.size() >= MAX_FILES) return;
+
+                files.put(name, text);
+                broadcast(roomId, "code|" + name + "|" + text, session);
+            }
+            case "delfile" -> {
+                Map<String, String> files = roomFiles.get(roomId);
+                // a room always keeps at least one file
+                if (files != null && files.size() > 1 && files.remove(payload) != null) {
+                    broadcast(roomId, "delfile|" + payload, session);
+                }
             }
             default -> { }   // ignore unknown messages
         }
@@ -97,7 +120,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
         members.remove(session);
         if (members.isEmpty()) {
-            rooms.remove(roomId);   // the room's code is kept, in case people come back
+            rooms.remove(roomId);   // the room's files are kept, in case people come back
         } else {
             broadcastUsers(roomId);
         }

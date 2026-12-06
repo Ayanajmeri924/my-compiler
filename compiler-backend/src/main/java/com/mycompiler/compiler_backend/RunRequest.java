@@ -1,3 +1,7 @@
 package com.mycompiler.compiler_backend;
 
-public record RunRequest(String language, String code) {}
+import java.util.List;
+
+public record RunRequest(String entry, List<SourceFile> files) {
+    public record SourceFile(String name, String content) {}
+}

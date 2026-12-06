@@ -10,55 +10,79 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 @Service
 public class CodeExecutionService {
 
-    private static final long TIMEOUT_SECONDS = 15;     // Java needs a moment to start in Docker
-    private static final int MAX_OUTPUT_BYTES = 10_000; // cut off huge outputs
+    private static final long TIMEOUT_SECONDS = 20;      // compiling several files takes a bit longer
+    private static final int MAX_OUTPUT_BYTES = 10_000;
+    private static final int MAX_FILES = 20;
+    private static final int MAX_TOTAL_CHARS = 200_000;
 
-    public RunResponse execute(String language, String code) {
+    // Only simple names ending in .java or .py (this also blocks tricks like ../../something)
+    private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
+
+    public RunResponse execute(String entry, List<RunRequest.SourceFile> files) {
+        // 1. Check the request
+        if (entry == null || files == null || files.isEmpty()) {
+            return new RunResponse("Nothing to run.", true);
+        }
+        if (files.size() > MAX_FILES) {
+            return new RunResponse("Too many files (max " + MAX_FILES + ").", true);
+        }
+        int totalChars = 0;
+        boolean entryFound = false;
+        for (RunRequest.SourceFile f : files) {
+            if (f.name() == null || f.content() == null || !FILE_NAME.matcher(f.name()).matches()) {
+                return new RunResponse("Invalid file name: " + f.name(), true);
+            }
+            totalChars += f.content().length();
+            if (f.name().equals(entry)) entryFound = true;
+        }
+        if (totalChars > MAX_TOTAL_CHARS) {
+            return new RunResponse("The code is too large to run.", true);
+        }
+        if (!entryFound) {
+            return new RunResponse("The file to run was not found.", true);
+        }
+
+        // 2. Decide how to run it
+        String image;
+        List<String> runCommand;
+        if (entry.endsWith(".java")) {
+            String className = entry.substring(0, entry.length() - ".java".length());
+            image = "eclipse-temurin:21-jdk";
+            // compile every .java file together, then run the class we opened
+            runCommand = List.of("sh", "-c", "javac -d /tmp/out *.java && java -cp /tmp/out " + className);
+        } else {
+            image = "python:3.12-slim";
+            runCommand = List.of("python", "-B", entry);
+        }
+
         Path dir = null;
         String containerName = "sandbox-" + UUID.randomUUID();
         try {
             dir = Files.createTempDirectory("run-");
-
-            String image;
-            String fileName;
-            List<String> runCommand;
-            switch (language) {
-                case "java" -> {
-                    image = "eclipse-temurin:21-jdk";
-                    fileName = "Main.java";
-                    runCommand = List.of("java", "Main.java");
-                }
-                case "python" -> {
-                    image = "python:3.12-slim";
-                    fileName = "main.py";
-                    runCommand = List.of("python", "main.py");
-                }
-                default -> {
-                    return new RunResponse("Unsupported language: " + language, true);
-                }
+            for (RunRequest.SourceFile f : files) {
+                Files.writeString(dir.resolve(f.name()), f.content());
             }
 
-            Files.writeString(dir.resolve(fileName), code);
-
-            // The locked-down container
+            // 3. The same locked-down container as Piece 4
             List<String> command = new ArrayList<>(List.of(
                     "docker", "run",
-                    "--rm",                                  // delete container when done
+                    "--rm",
                     "--name", containerName,
-                    "--network", "none",                     // no internet
-                    "--memory", "512m",                      // memory limit
-                    "--cpus", "1",                           // CPU limit
-                    "--pids-limit", "64",                    // stops fork bombs
-                    "--read-only",                           // container filesystem is read-only
-                    "--tmpfs", "/tmp:rw,size=64m",           // small writable scratch space
-                    "--cap-drop", "ALL",                     // remove extra Linux privileges
+                    "--network", "none",
+                    "--memory", "512m",
+                    "--cpus", "1",
+                    "--pids-limit", "64",
+                    "--read-only",
+                    "--tmpfs", "/tmp:rw,size=64m",
+                    "--cap-drop", "ALL",
                     "--security-opt", "no-new-privileges",
-                    "-v", dir.toAbsolutePath() + ":/app:ro", // only this folder, read-only
+                    "-v", dir.toAbsolutePath() + ":/app:ro",
                     "-w", "/app",
                     image
             ));
@@ -73,7 +97,7 @@ public class CodeExecutionService {
             boolean finished = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
                 process.destroyForcibly();
-                killContainer(containerName);   // make sure the container really stops
+                killContainer(containerName);
                 return new RunResponse("Time limit exceeded (" + TIMEOUT_SECONDS + "s).", true);
             }
 

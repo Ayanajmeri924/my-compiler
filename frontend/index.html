@@ -14,6 +14,8 @@
       --accent: #3fb68b;
       --error: #f28b82;
       --warn-bg: #4a3b1c;
+      --hover: #2d2d30;
+      --active: #37373d;
     }
     * { box-sizing: border-box; }
     html, body { height: 100%; margin: 0; }
@@ -36,15 +38,15 @@
       border-bottom: 1px solid var(--border);
     }
     .brand { font-weight: 600; margin-right: auto; }
-    select, button {
+    button {
       font: inherit;
       color: var(--text);
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 6px 12px;
+      cursor: pointer;
     }
-    button { cursor: pointer; }
     button.run {
       background: var(--accent);
       border-color: var(--accent);
@@ -52,7 +54,7 @@
       font-weight: 600;
     }
     button.run:disabled { opacity: .6; cursor: wait; }
-    select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:focus-visible, .file:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     [hidden] { display: none !important; }
 
     /* Message bar under the header */
@@ -63,8 +65,50 @@
       font-size: 14px;
     }
 
-    /* Editor + status bar + output */
-    main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+    /* Sidebar (file list) + main area */
+    .workspace { flex: 1; display: flex; min-height: 0; }
+
+    #sidebar {
+      width: 220px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+    }
+    .side-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      font-size: 13px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+    }
+    .side-title button { padding: 0 9px; font-size: 16px; line-height: 1.5; }
+    #fileList { list-style: none; margin: 0; padding: 4px 0; overflow: auto; }
+    .file {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .file:hover { background: var(--hover); }
+    .file.active { background: var(--active); }
+    .file .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file .who { font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .file .del {
+      visibility: hidden;
+      padding: 0 6px;
+      border: none;
+      background: none;
+      color: var(--muted);
+    }
+    .file:hover .del, .file .del:focus-visible { visibility: visible; }
+
+    main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
     #editor { flex: 1; min-height: 0; }
 
     /* Who is in the room, and who is typing */
@@ -107,6 +151,8 @@
     }
     #output.error { color: var(--error); }
     .hint { color: var(--muted); font-size: 13px; }
+
+    @media (max-width: 700px) { #sidebar { width: 140px; } }
   </style>
 </head>
 <body>
@@ -116,31 +162,37 @@
   <span id="roomInfo" class="hint" hidden></span>
   <button id="createRoomBtn">Create room</button>
   <button id="copyLinkBtn" hidden>Copy invite link</button>
-  <select id="language" aria-label="Language">
-    <option value="java">Java</option>
-    <option value="python">Python</option>
-  </select>
   <button id="runBtn" class="run">Run</button>
 </header>
 
 <div id="banner" hidden></div>
 
-<main>
-  <div id="editor"></div>
-
-  <div id="statusbar" hidden>
-    <span id="users"></span>
-    <span id="typing"></span>
-  </div>
-
-  <section class="output-wrap">
-    <div class="output-title">
-      <span>Output (Ctrl + Enter to run)</span>
-      <button id="clearBtn">Clear</button>
+<div class="workspace">
+  <aside id="sidebar">
+    <div class="side-title">
+      <span>FILES</span>
+      <button id="newFileBtn" title="New file" aria-label="New file">+</button>
     </div>
-    <pre id="output">Press Run to see the output here.</pre>
-  </section>
-</main>
+    <ul id="fileList"></ul>
+  </aside>
+
+  <main>
+    <div id="editor"></div>
+
+    <div id="statusbar" hidden>
+      <span id="users"></span>
+      <span id="typing"></span>
+    </div>
+
+    <section class="output-wrap">
+      <div class="output-title">
+        <span>Output (Ctrl + Enter runs the file you have open)</span>
+        <button id="clearBtn">Clear</button>
+      </div>
+      <pre id="output">Press Run to see the output here.</pre>
+    </section>
+  </main>
+</div>
 
 <!-- Monaco Editor (the editor engine inside VS Code) -->
 <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
@@ -149,22 +201,24 @@
   const API_BASE = "http://localhost:8080/api";
   const WS_URL = "ws://localhost:8080/ws";
 
-  // Starter code for each language
-  const TEMPLATES = {
-    java: `public class Main {
+  const MAIN_TEMPLATE = `public class Main {
     public static void main(String[] args) {
         System.out.println("Hello, world!");
     }
-}`,
-    python: `print("Hello, world!")`
-  };
+}
+`;
 
-  const languageSelect = document.getElementById("language");
+  // File rules (the backend checks the same rules)
+  const FILE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,40}\.(java|py)$/;
+  const MAX_FILES = 20;
+
   const runBtn = document.getElementById("runBtn");
   const clearBtn = document.getElementById("clearBtn");
   const output = document.getElementById("output");
   const createRoomBtn = document.getElementById("createRoomBtn");
   const copyLinkBtn = document.getElementById("copyLinkBtn");
+  const newFileBtn = document.getElementById("newFileBtn");
+  const fileListEl = document.getElementById("fileList");
   const roomInfo = document.getElementById("roomInfo");
   const banner = document.getElementById("banner");
   const statusbar = document.getElementById("statusbar");
@@ -177,10 +231,13 @@
   let editor;
   let socket = null;
 
-  // Live sync state
-  let applyingRemote = false;   // true while we apply someone else's change (so we do not echo it back)
-  let pendingCode = null;       // code that arrived before the editor finished loading
-  let pendingLang = null;
+  // Files: name -> Monaco model (the text of that file). activeFile is the one we have open.
+  const files = new Map();
+  const viewStates = new Map();   // name -> saved cursor and scroll position
+  let activeFile = null;
+
+  let applyingRemote = false;     // true while we apply someone else's change (so we do not echo it back)
+  const pendingMessages = [];     // messages that arrived before the editor finished loading
 
   /* ---------- Editor ---------- */
 
@@ -188,8 +245,7 @@
 
   require(["vs/editor/editor.main"], function () {
     editor = monaco.editor.create(document.getElementById("editor"), {
-      value: TEMPLATES.java,
-      language: "java",
+      model: null,
       theme: "vs-dark",
       fontSize: 15,
       minimap: { enabled: false },
@@ -200,27 +256,149 @@
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
 
-    // Every local edit: tell the room we are typing and send our full code
+    // Every local edit: tell the room we are typing and send the full text of this file
     editor.onDidChangeModelContent(() => {
-      if (applyingRemote) return;
+      if (applyingRemote || !activeFile) return;
       sendTyping();
-      send("code|" + editor.getValue());
+      send(`code|${activeFile}|${editor.getValue()}`);
     });
 
     // Every cursor move or selection: tell the room where we are
     editor.onDidChangeCursorSelection(scheduleCursor);
 
-    // If the room's code arrived while the editor was still loading, apply it now
-    if (pendingLang !== null) applyRemoteLanguage(pendingLang);
-    if (pendingCode !== null) applyRemoteCode(pendingCode);
+    // Start with one file
+    ensureFile("Main.java", MAIN_TEMPLATE);
+    openFile("Main.java");
+
+    // Handle anything the server sent while the editor was loading
+    pendingMessages.forEach(handleMessage);
+    pendingMessages.length = 0;
   });
 
-  languageSelect.addEventListener("change", () => {
-    const lang = languageSelect.value;
-    monaco.editor.setModelLanguage(editor.getModel(), lang);
-    send("lang|" + lang);
-    editor.setValue(TEMPLATES[lang]);   // this triggers a change, so the new code is sent too
+  /* ---------- Files ---------- */
+
+  function languageOf(name) {
+    return name.endsWith(".py") ? "python" : "java";
+  }
+
+  function templateFor(name) {
+    if (name.endsWith(".py")) return `# ${name}\n`;
+    return `public class ${name.replace(".java", "")} {\n    \n}\n`;
+  }
+
+  // Get the model of a file, creating it if it does not exist yet
+  function ensureFile(name, text = "") {
+    let model = files.get(name);
+    if (!model) {
+      model = monaco.editor.createModel(text, languageOf(name), monaco.Uri.parse("inmemory://room/" + name));
+      files.set(name, model);
+      renderFileList();
+    }
+    return model;
+  }
+
+  function openFile(name) {
+    const model = files.get(name);
+    if (!model) return;
+
+    if (activeFile) viewStates.set(activeFile, editor.saveViewState());
+    for (const user of remoteUsers.values()) user.decorations.clear();   // remove cursors of the old file
+
+    activeFile = name;
+    editor.setModel(model);
+    const saved = viewStates.get(name);
+    if (saved) editor.restoreViewState(saved);
+
+    renderFileList();
+    renderRemoteCursors();
+    sendCursor();                  // tell the room which file we are in
+    editor.focus();
+  }
+
+  function removeFile(name) {
+    const model = files.get(name);
+    if (!model) return;
+
+    if (name === activeFile) {
+      editor.setModel(null);
+      activeFile = null;
+    }
+    model.dispose();
+    files.delete(name);
+    viewStates.delete(name);
+
+    if (!activeFile && files.size > 0) openFile(sortedNames()[0]);
+    else renderFileList();
+  }
+
+  function sortedNames() {
+    return [...files.keys()].sort();
+  }
+
+  // The "+" button
+  newFileBtn.addEventListener("click", () => {
+    if (files.size >= MAX_FILES) { alert(`A room can have at most ${MAX_FILES} files.`); return; }
+
+    let name = (prompt("New file name (for example Helper.java or utils.py)") || "").trim();
+    if (!name) return;
+    if (!name.includes(".")) name += activeFile && languageOf(activeFile) === "python" ? ".py" : ".java";
+
+    if (!FILE_NAME.test(name)) {
+      alert("Use only letters, digits and _ in the name, and end it with .java or .py");
+      return;
+    }
+    if (files.has(name)) { openFile(name); return; }
+
+    const model = ensureFile(name, templateFor(name));
+    send(`code|${name}|${model.getValue()}`);   // creates the file for everyone in the room
+    openFile(name);
   });
+
+  function deleteFileFromUser(name) {
+    if (files.size <= 1) { alert("A room needs at least one file."); return; }
+    if (!confirm(`Delete ${name} for everyone in this room?`)) return;
+    removeFile(name);
+    send(`delfile|${name}`);
+  }
+
+  // Draw the file list: names, who is inside each file, and a delete button
+  function renderFileList() {
+    fileListEl.replaceChildren();
+
+    for (const name of sortedNames()) {
+      const li = document.createElement("li");
+      li.className = "file" + (name === activeFile ? " active" : "");
+      li.tabIndex = 0;
+      li.setAttribute("role", "button");
+      li.addEventListener("click", () => openFile(name));
+      li.addEventListener("keydown", (e) => { if (e.key === "Enter") openFile(name); });
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "name";
+      nameEl.textContent = name;
+      li.appendChild(nameEl);
+
+      // Other people who currently have this file open
+      for (const [nick, user] of remoteUsers) {
+        if (user.file !== name) continue;
+        const who = document.createElement("span");
+        who.className = "who";
+        who.style.color = user.color;
+        who.textContent = nick;
+        li.appendChild(who);
+      }
+
+      const del = document.createElement("button");
+      del.className = "del";
+      del.textContent = "✕";
+      del.title = "Delete file";
+      del.setAttribute("aria-label", "Delete " + name);
+      del.addEventListener("click", (e) => { e.stopPropagation(); deleteFileFromUser(name); });
+      li.appendChild(del);
+
+      fileListEl.appendChild(li);
+    }
+  }
 
   /* ---------- Running code ---------- */
 
@@ -229,7 +407,9 @@
     output.classList.toggle("error", isError);
   }
 
+  // Sends ALL files, and says which one to start from
   async function runCode() {
+    if (!activeFile) return;
     runBtn.disabled = true;
     showOutput("Running...");
 
@@ -238,8 +418,8 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          language: languageSelect.value,
-          code: editor.getValue()
+          entry: activeFile,
+          files: [...files].map(([name, model]) => ({ name, content: model.getValue() }))
         })
       });
       const result = await response.json();
@@ -313,30 +493,21 @@
   /* ---------- Live connection (WebSocket) ---------- */
 
   // Messages are plain text in the form  type|payload
-  //   server -> us:  users|Ayan,Sam              (who is in the room)
-  //                  typing|Sam                  (Sam just typed something)
-  //                  code|<full code>            (someone changed the code)
-  //                  lang|python                 (someone changed the language)
-  //                  cursor|Sam|line,col,line,col (where Sam's cursor and selection are)
-  //   us -> server:  typing|   code|<full code>   lang|<language>   cursor|line,col,line,col
+  //   server -> us:  users|Ayan,Sam                      who is in the room
+  //                  typing|Sam                          Sam just typed something
+  //                  files|Main.java,Helper.java         the files of the room (sent when we join)
+  //                  code|Helper.java|<full text>        a file was created or changed
+  //                  delfile|Helper.java                 a file was deleted
+  //                  cursor|Sam|Helper.java|3,5,3,5      Sam's cursor: file, line, column, selection start
+  //   us -> server:  typing|   code|<file>|<text>   delfile|<file>   cursor|<file>|line,col,line,col
   function connectSocket() {
     socket = new WebSocket(
       `${WS_URL}?room=${encodeURIComponent(roomId)}&nick=${encodeURIComponent(nickname)}`
     );
 
     socket.onmessage = (event) => {
-      const i = event.data.indexOf("|");
-      const type = event.data.slice(0, i);
-      const payload = event.data.slice(i + 1);   // everything after the first "|"
-
-      if (type === "users") showUsers(payload.split(","));
-      else if (type === "typing") showTyping(payload);
-      else if (type === "code") applyRemoteCode(payload);
-      else if (type === "lang") applyRemoteLanguage(payload);
-      else if (type === "cursor") {
-        const j = payload.indexOf("|");
-        showRemoteCursor(payload.slice(0, j), payload.slice(j + 1));
-      }
+      if (!editor) pendingMessages.push(event.data);   // editor not ready yet: handle it later
+      else handleMessage(event.data);
     };
 
     socket.onclose = () => {
@@ -350,33 +521,75 @@
     if (socket && socket.readyState === WebSocket.OPEN) socket.send(text);
   }
 
+  function handleMessage(data) {
+    const i = data.indexOf("|");
+    const type = data.slice(0, i);
+    const payload = data.slice(i + 1);   // everything after the first "|"
+
+    switch (type) {
+      case "users":
+        showUsers(payload.split(","));
+        break;
+      case "typing":
+        showTyping(payload);
+        break;
+      case "files":
+        syncFileList(payload);
+        break;
+      case "code": {
+        const j = payload.indexOf("|");
+        applyRemoteCode(payload.slice(0, j), payload.slice(j + 1));
+        break;
+      }
+      case "delfile":
+        removeFile(payload);
+        break;
+      case "cursor": {
+        const [nick, file, coords] = payload.split("|");
+        showRemoteCursor(nick, file, coords);
+        break;
+      }
+    }
+  }
+
   /* ---------- Applying other people's changes ---------- */
 
-  function applyRemoteCode(text) {
-    if (!editor) { pendingCode = text; return; }   // editor not ready yet
-    if (editor.getValue() === text) return;
+  // The server tells us which files the room has when we join
+  function syncFileList(payload) {
+    const names = payload ? payload.split(",") : [];
 
-    const model = editor.getModel();
-    const selections = editor.getSelections();   // remember where our cursor is
+    if (names.length === 0) {
+      // A brand new room: our files become the room's files
+      for (const [name, model] of files) send(`code|${name}|${model.getValue()}`);
+      return;
+    }
+
+    for (const name of [...files.keys()]) {
+      if (!names.includes(name)) removeFile(name);   // we have a file the room does not
+    }
+    for (const name of names) ensureFile(name);      // the room has files we do not (text follows)
+    if (!files.has(activeFile)) openFile(names[0]);
+  }
+
+  function applyRemoteCode(name, text) {
+    if (!FILE_NAME.test(name)) return;
+    const model = ensureFile(name, text);      // a new file is created with this text
+    if (model.getValue() === text) return;
+
+    const isActive = name === activeFile;
+    const selections = isActive ? editor.getSelections() : null;   // remember where our cursor is
 
     applyingRemote = true;
     model.applyEdits([{ range: model.getFullModelRange(), text }]);
     applyingRemote = false;
 
-    editor.setSelections(selections);            // put our cursor back
-  }
-
-  function applyRemoteLanguage(lang) {
-    if (!editor) { pendingLang = lang; return; }
-    if (!TEMPLATES[lang]) return;                // ignore unknown languages
-    languageSelect.value = lang;
-    monaco.editor.setModelLanguage(editor.getModel(), lang);
+    if (isActive) editor.setSelections(selections);                // put our cursor back
   }
 
   /* ---------- Other people's cursors (name tags) ---------- */
 
   const COLORS = ["#f28b82", "#fbbc04", "#5bd18b", "#4fc3f7", "#c58af9", "#ff8a65"];
-  const remoteUsers = new Map();   // nickname -> { id, decorations }
+  const remoteUsers = new Map();   // nickname -> { id, color, decorations, file, payload }
   let nextUserId = 0;
 
   // One <style> element holds a few CSS rules per person: caret, selection colour, name tag
@@ -415,20 +628,35 @@
       }
     `;
 
-    user = { id, decorations: editor.createDecorationsCollection([]) };
+    user = { id, color, decorations: editor.createDecorationsCollection([]), file: null, payload: null };
     remoteUsers.set(nick, user);
     return user;
   }
 
-  // payload looks like "line,col,startLine,startCol"  (cursor position, then where the selection started)
-  function showRemoteCursor(nick, payload) {
+  function showRemoteCursor(nick, file, payload) {
     if (!editor || nick === nickname) return;
 
-    const n = payload.split(",").map(Number);
+    const user = getRemoteUser(nick);
+    const movedFile = user.file !== file;
+    user.file = file;
+    user.payload = payload;
+
+    drawUser(user);
+    if (movedFile) renderFileList();   // the name moves to the other file in the list
+  }
+
+  // Draw one person's caret and selection, but only if they are in the file we have open
+  function drawUser(user) {
+    if (!editor || user.file !== activeFile || !user.payload) {
+      user.decorations.clear();
+      return;
+    }
+
+    // payload looks like "line,col,startLine,startCol" (cursor position, then where the selection started)
+    const n = user.payload.split(",").map(Number);
     if (n.length !== 4 || n.some((x) => !Number.isInteger(x) || x < 1)) return;
     const [line, col, startLine, startCol] = n;
 
-    const user = getRemoteUser(nick);
     const decorations = [{
       range: new monaco.Range(line, col, line, col),
       options: { afterContentClassName: `rc-${user.id}-head` }
@@ -443,6 +671,10 @@
     user.decorations.set(decorations);
   }
 
+  function renderRemoteCursors() {
+    for (const user of remoteUsers.values()) drawUser(user);
+  }
+
   // Send our own cursor, at most about 16 times per second
   let cursorTimer = null;
   function scheduleCursor() {
@@ -454,9 +686,10 @@
   }
 
   function sendCursor() {
-    if (!editor) return;
+    if (!editor || !activeFile) return;
     const s = editor.getSelection();
-    send(`cursor|${s.positionLineNumber},${s.positionColumn},${s.selectionStartLineNumber},${s.selectionStartColumn}`);
+    if (!s) return;
+    send(`cursor|${activeFile}|${s.positionLineNumber},${s.positionColumn},${s.selectionStartLineNumber},${s.selectionStartColumn}`);
   }
 
   /* ---------- Presence and typing tag ---------- */
@@ -472,6 +705,7 @@
         remoteUsers.delete(nick);
       }
     }
+    renderFileList();
 
     // Someone joined or left, so send our position again: newcomers see us right away
     sendCursor();
