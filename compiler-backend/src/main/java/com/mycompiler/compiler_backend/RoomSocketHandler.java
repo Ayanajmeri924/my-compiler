@@ -24,6 +24,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // room id -> the live connections inside that room
     private final Map<String, Set<WebSocketSession>> rooms = new ConcurrentHashMap<>();
 
+    // room id -> latest code and language, so people who join late get them
+    private final Map<String, String> roomCode = new ConcurrentHashMap<>();
+    private final Map<String, String> roomLanguage = new ConcurrentHashMap<>();
+
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
     }
@@ -43,6 +47,12 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         session.getAttributes().put("nick", nick);
         rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
 
+        // Give the newcomer the room's current language and code
+        String lang = roomLanguage.get(roomId);
+        if (lang != null) send(session, "lang|" + lang);
+        String code = roomCode.get(roomId);
+        if (code != null) send(session, "code|" + code);
+
         broadcastUsers(roomId);
     }
 
@@ -53,9 +63,23 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         if (roomId == null) return;
 
         String[] parts = message.getPayload().split("\\|", 2);
-        if (parts[0].equals("typing")) {
-            String nick = (String) session.getAttributes().get("nick");
-            broadcast(roomId, "typing|" + nick, session);   // tell everyone except the sender
+        String type = parts[0];
+        String payload = parts.length > 1 ? parts[1] : "";
+
+        switch (type) {
+            case "typing" -> {
+                String nick = (String) session.getAttributes().get("nick");
+                broadcast(roomId, "typing|" + nick, session);   // everyone except the sender
+            }
+            case "code" -> {
+                roomCode.put(roomId, payload);
+                broadcast(roomId, "code|" + payload, session);
+            }
+            case "lang" -> {
+                roomLanguage.put(roomId, payload);
+                broadcast(roomId, "lang|" + payload, session);
+            }
+            default -> { }   // ignore unknown messages
         }
     }
 
@@ -69,7 +93,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
         members.remove(session);
         if (members.isEmpty()) {
-            rooms.remove(roomId);
+            rooms.remove(roomId);   // the room's code is kept, in case people come back
         } else {
             broadcastUsers(roomId);
         }
@@ -90,15 +114,18 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
 
-        TextMessage message = new TextMessage(text);
         for (WebSocketSession s : members) {
-            if (s == except || !s.isOpen()) continue;
-            try {
-                synchronized (s) {          // a session must not send two things at once
-                    s.sendMessage(message);
-                }
-            } catch (IOException ignored) {}
+            if (s != except) send(s, text);
         }
+    }
+
+    private void send(WebSocketSession session, String text) {
+        if (!session.isOpen()) return;
+        try {
+            synchronized (session) {   // a session must not send two things at once
+                session.sendMessage(new TextMessage(text));
+            }
+        } catch (IOException ignored) { }
     }
 
     private String param(WebSocketSession session, String name) {

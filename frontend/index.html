@@ -177,6 +177,11 @@
   let editor;
   let socket = null;
 
+  // Live sync state
+  let applyingRemote = false;   // true while we apply someone else's change (so we do not echo it back)
+  let pendingCode = null;       // code that arrived before the editor finished loading
+  let pendingLang = null;
+
   /* ---------- Editor ---------- */
 
   require.config({ paths: { vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs" } });
@@ -194,14 +199,23 @@
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
 
-    // Every edit tells the room "I am typing"
-    editor.onDidChangeModelContent(sendTyping);
+    // Every local edit: tell the room we are typing and send our full code
+    editor.onDidChangeModelContent(() => {
+      if (applyingRemote) return;
+      sendTyping();
+      send("code|" + editor.getValue());
+    });
+
+    // If the room's code arrived while the editor was still loading, apply it now
+    if (pendingLang !== null) applyRemoteLanguage(pendingLang);
+    if (pendingCode !== null) applyRemoteCode(pendingCode);
   });
 
   languageSelect.addEventListener("change", () => {
     const lang = languageSelect.value;
     monaco.editor.setModelLanguage(editor.getModel(), lang);
-    editor.setValue(TEMPLATES[lang]);
+    send("lang|" + lang);
+    editor.setValue(TEMPLATES[lang]);   // this triggers a change, so the new code is sent too
   });
 
   /* ---------- Running code ---------- */
@@ -297,7 +311,9 @@
   // Messages are plain text in the form  type|payload
   //   server -> us:  users|Ayan,Sam      (who is in the room)
   //                  typing|Sam          (Sam just typed something)
-  //   us -> server:  typing|
+  //                  code|<full code>    (someone changed the code)
+  //                  lang|python         (someone changed the language)
+  //   us -> server:  typing|   code|<full code>   lang|<language>
   function connectSocket() {
     socket = new WebSocket(
       `${WS_URL}?room=${encodeURIComponent(roomId)}&nick=${encodeURIComponent(nickname)}`
@@ -306,10 +322,12 @@
     socket.onmessage = (event) => {
       const i = event.data.indexOf("|");
       const type = event.data.slice(0, i);
-      const payload = event.data.slice(i + 1);
+      const payload = event.data.slice(i + 1);   // everything after the first "|"
 
       if (type === "users") showUsers(payload.split(","));
       else if (type === "typing") showTyping(payload);
+      else if (type === "code") applyRemoteCode(payload);
+      else if (type === "lang") applyRemoteLanguage(payload);
     };
 
     socket.onclose = () => {
@@ -319,12 +337,41 @@
     };
   }
 
+  function send(text) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(text);
+  }
+
+  /* ---------- Applying other people's changes ---------- */
+
+  function applyRemoteCode(text) {
+    if (!editor) { pendingCode = text; return; }   // editor not ready yet
+    if (editor.getValue() === text) return;
+
+    const model = editor.getModel();
+    const selections = editor.getSelections();   // remember where our cursor is
+
+    applyingRemote = true;
+    model.applyEdits([{ range: model.getFullModelRange(), text }]);
+    applyingRemote = false;
+
+    editor.setSelections(selections);            // put our cursor back
+  }
+
+  function applyRemoteLanguage(lang) {
+    if (!editor) { pendingLang = lang; return; }
+    if (!TEMPLATES[lang]) return;                // ignore unknown languages
+    languageSelect.value = lang;
+    monaco.editor.setModelLanguage(editor.getModel(), lang);
+  }
+
+  /* ---------- Presence and typing tag ---------- */
+
   function showUsers(names) {
     const labels = names.map((n) => (n === nickname ? `${n} (you)` : n));
     usersEl.textContent = "In room: " + labels.join(", ");
   }
 
-  // Typing indicator: remember who typed recently, forget them after 2 seconds of silence
+  // Remember who typed recently, forget them after 2 seconds of silence
   const typingTimers = new Map();   // nickname -> timeout id
 
   function showTyping(name) {
@@ -348,11 +395,10 @@
   // Tell the room we are typing, but at most once per second
   let lastTypingSent = 0;
   function sendTyping() {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
     const now = Date.now();
     if (now - lastTypingSent < 1000) return;
     lastTypingSent = now;
-    socket.send("typing|");
+    send("typing|");
   }
 
   joinRoom();
