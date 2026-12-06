@@ -4,6 +4,8 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -16,15 +18,15 @@ import java.util.stream.Stream;
 @Service
 public class CodeExecutionService {
 
-    private static final long TIMEOUT_SECONDS = 20;      // compiling several files takes a bit longer
+    private static final long TIMEOUT_SECONDS = 20;
     private static final int MAX_OUTPUT_BYTES = 10_000;
     private static final int MAX_FILES = 20;
     private static final int MAX_TOTAL_CHARS = 200_000;
+    private static final int MAX_STDIN_CHARS = 10_000;
 
-    // Only simple names ending in .java or .py (this also blocks tricks like ../../something)
     private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
-    public RunResponse execute(String entry, List<RunRequest.SourceFile> files) {
+    public RunResponse execute(String entry, List<RunRequest.SourceFile> files, String stdin) {
         // 1. Check the request
         if (entry == null || files == null || files.isEmpty()) {
             return new RunResponse("Nothing to run.", true);
@@ -48,13 +50,21 @@ public class CodeExecutionService {
             return new RunResponse("The file to run was not found.", true);
         }
 
+        // The input the program will read (make sure the last line ends with a newline)
+        String input = stdin == null ? "" : stdin;
+        if (input.length() > MAX_STDIN_CHARS) {
+            return new RunResponse("The input is too long (max " + MAX_STDIN_CHARS + " characters).", true);
+        }
+        if (!input.isEmpty() && !input.endsWith("\n")) {
+            input += "\n";
+        }
+
         // 2. Decide how to run it
         String image;
         List<String> runCommand;
         if (entry.endsWith(".java")) {
             String className = entry.substring(0, entry.length() - ".java".length());
             image = "eclipse-temurin:21-jdk";
-            // compile every .java file together, then run the class we opened
             runCommand = List.of("sh", "-c", "javac -d /tmp/out *.java && java -cp /tmp/out " + className);
         } else {
             image = "python:3.12-slim";
@@ -69,10 +79,11 @@ public class CodeExecutionService {
                 Files.writeString(dir.resolve(f.name()), f.content());
             }
 
-            // 3. The same locked-down container as Piece 4
+            // 3. The same locked-down container, now with "-i" so it can receive input
             List<String> command = new ArrayList<>(List.of(
                     "docker", "run",
                     "--rm",
+                    "-i",
                     "--name", containerName,
                     "--network", "none",
                     "--memory", "512m",
@@ -93,6 +104,13 @@ public class CodeExecutionService {
                     .redirectErrorStream(true)
                     .redirectOutput(outputFile.toFile())
                     .start();
+
+            // Give the program its input, then close it (so the program sees "no more input")
+            try (OutputStream toProgram = process.getOutputStream()) {
+                toProgram.write(input.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+                // the program may already have finished without reading everything
+            }
 
             boolean finished = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
