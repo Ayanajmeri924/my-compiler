@@ -173,7 +173,46 @@
     }
     #termInput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-    @media (max-width: 700px) { #sidebar { width: 140px; } }
+    /* Chat panel (right side, only inside a room) */
+    #chat {
+      width: 280px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+    }
+    #chatMessages { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
+    .msg { margin-bottom: 10px; }
+    .msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--muted); }
+    .msg-nick { font-weight: 600; font-size: 13px; }
+    .msg-text { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .chat-row { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
+    #chatInput {
+      flex: 1;
+      min-width: 0;
+      padding: 6px 8px;
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    #chatInput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .badge {
+      display: inline-block;
+      min-width: 18px;
+      padding: 0 5px;
+      margin-left: 4px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #0b2a1f;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: center;
+    }
+
+    @media (max-width: 700px) { #sidebar { width: 140px; } #chat { width: 190px; } }
   </style>
 </head>
 <body>
@@ -183,6 +222,7 @@
   <span id="roomInfo" class="hint" hidden></span>
   <button id="createRoomBtn">Create room</button>
   <button id="copyLinkBtn" hidden>Copy invite link</button>
+  <button id="chatBtn" hidden>Chat<span id="chatBadge" class="badge" hidden>0</span></button>
   <button id="runBtn" class="run">Run</button>
 </header>
 
@@ -222,6 +262,16 @@
       </div>
     </section>
   </main>
+
+  <aside id="chat" hidden>
+    <div class="side-title"><span>CHAT</span></div>
+    <div id="chatMessages" role="log" aria-live="polite"></div>
+    <div class="chat-row">
+      <input id="chatInput" type="text" maxlength="1000" autocomplete="off"
+             aria-label="Chat message" placeholder="Message the room...">
+      <button id="chatSendBtn">Send</button>
+    </div>
+  </aside>
 </div>
 
 <!-- Monaco Editor (the editor engine inside VS Code) -->
@@ -249,6 +299,12 @@
   const stopBtn = document.getElementById("stopBtn");
   const termRow = document.getElementById("termRow");
   const termInput = document.getElementById("termInput");
+  const chatBtn = document.getElementById("chatBtn");
+  const chatBadge = document.getElementById("chatBadge");
+  const chatPanel = document.getElementById("chat");
+  const chatMessages = document.getElementById("chatMessages");
+  const chatInput = document.getElementById("chatInput");
+  const chatSendBtn = document.getElementById("chatSendBtn");
   const createRoomBtn = document.getElementById("createRoomBtn");
   const copyLinkBtn = document.getElementById("copyLinkBtn");
   const newFileBtn = document.getElementById("newFileBtn");
@@ -603,6 +659,8 @@
     copyLinkBtn.hidden = false;
     createRoomBtn.hidden = true;
     statusbar.hidden = false;
+    chatBtn.hidden = false;
+    chatPanel.hidden = false;
 
     connectSocket();
   }
@@ -661,6 +719,16 @@
       case "delfile":
         removeFile(payload);
         break;
+      case "chat": {
+        // payload looks like  nickname|time|text   (the text may contain "|" itself)
+        const a = payload.indexOf("|");
+        const b = payload.indexOf("|", a + 1);
+        const time = Number(payload.slice(a + 1, b));
+        if (a > 0 && b > a && Number.isFinite(time)) {
+          addChatMessage(payload.slice(0, a), time, payload.slice(b + 1));
+        }
+        break;
+      }
       case "cursor": {
         const [nick, file, coords] = payload.split("|");
         showRemoteCursor(nick, file, coords);
@@ -718,7 +786,7 @@
     if (user) return user;
 
     const id = nextUserId++;
-    const color = COLORS[id % COLORS.length];
+    const color = colorFor(nick);
     const safeName = nick.replace(/[\\"]/g, "\\$&");   // keep the name safe inside CSS
 
     cursorStyles.textContent += `
@@ -808,6 +876,84 @@
     if (!s) return;
     send(`cursor|${activeFile}|${s.positionLineNumber},${s.positionColumn},${s.selectionStartLineNumber},${s.selectionStartColumn}`);
   }
+
+  /* ---------- Chat ---------- */
+
+  let unreadCount = 0;
+
+  // Every nickname gets the same colour everywhere (cursor, file list and chat)
+  function colorFor(nick) {
+    let hash = 0;
+    for (const ch of nick) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    return COLORS[hash % COLORS.length];
+  }
+
+  function addChatMessage(nick, time, text) {
+    const nearBottom = chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight < 60;
+    const mine = nick === nickname;
+
+    const item = document.createElement("div");
+    item.className = "msg";
+
+    const head = document.createElement("div");
+    head.className = "msg-head";
+
+    const who = document.createElement("span");
+    who.className = "msg-nick";
+    who.style.color = colorFor(nick);
+    who.textContent = mine ? "You" : nick;
+
+    const when = document.createElement("span");
+    when.textContent = new Date(time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    head.append(who, when);
+
+    const body = document.createElement("div");
+    body.className = "msg-text";
+    body.textContent = text;   // textContent keeps other people's messages from running as HTML
+
+    item.append(head, body);
+    chatMessages.appendChild(item);
+
+    // Stay at the bottom, unless the reader scrolled up to read older messages
+    if (nearBottom || mine) chatMessages.scrollTop = chatMessages.scrollHeight;
+
+    // Chat is closed: count the message
+    if (chatPanel.hidden && !mine) {
+      unreadCount++;
+      updateBadge();
+    }
+  }
+
+  function updateBadge() {
+    chatBadge.textContent = unreadCount;
+    chatBadge.hidden = unreadCount === 0;
+  }
+
+  chatBtn.addEventListener("click", () => {
+    chatPanel.hidden = !chatPanel.hidden;
+    if (!chatPanel.hidden) {
+      unreadCount = 0;
+      updateBadge();
+      chatMessages.scrollTop = chatMessages.scrollHeight;
+      chatInput.focus();
+    }
+  });
+
+  function sendChat() {
+    const text = chatInput.value.trim();
+    if (!text) return;
+    send("chat|" + text);   // the server sends it back to everyone, including us
+    chatInput.value = "";
+  }
+
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendChat();
+    }
+  });
+  chatSendBtn.addEventListener("click", sendChat);
 
   /* ---------- Presence and typing tag ---------- */
 

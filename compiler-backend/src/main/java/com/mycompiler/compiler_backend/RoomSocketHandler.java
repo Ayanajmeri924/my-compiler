@@ -11,8 +11,12 @@ import org.springframework.web.util.UriUtils;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +29,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     private static final int MAX_FILES = 20;
     private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
+    // NEW (chat)
+    private static final int MAX_CHAT_HISTORY = 100;
+    private static final int MAX_CHAT_LENGTH = 1000;
+
     private final RoomService roomService;
 
     // room id -> the live connections inside that room
@@ -32,6 +40,9 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
     // room id -> its files (file name -> text), kept so people who join late get them
     private final Map<String, Map<String, String>> roomFiles = new ConcurrentHashMap<>();
+
+    // NEW (chat): room id -> the latest chat messages, each stored as  nickname|time|text
+    private final Map<String, Deque<String>> roomChat = new ConcurrentHashMap<>();
 
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
@@ -61,6 +72,18 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         }
         send(session, "files|" + String.join(",", snapshot.keySet()));
         snapshot.forEach((name, text) -> send(session, "code|" + name + "|" + text));
+
+        // NEW (chat): send the newcomer the recent chat messages
+        Deque<String> chat = roomChat.get(roomId);
+        if (chat != null) {
+            List<String> history;
+            synchronized (chat) {
+                history = new ArrayList<>(chat);
+            }
+            for (String entry : history) {
+                send(session, "chat|" + entry);
+            }
+        }
 
         broadcastUsers(roomId);
     }
@@ -106,6 +129,22 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                     broadcast(roomId, "delfile|" + payload, session);
                 }
             }
+            // NEW (chat)
+            case "chat" -> {
+                String text = payload.strip();
+                if (text.isEmpty()) return;
+                if (text.length() > MAX_CHAT_LENGTH) text = text.substring(0, MAX_CHAT_LENGTH);
+
+                String nick = (String) session.getAttributes().get("nick");
+                String entry = nick + "|" + System.currentTimeMillis() + "|" + text;
+
+                Deque<String> chat = roomChat.computeIfAbsent(roomId, k -> new ArrayDeque<>());
+                synchronized (chat) {
+                    chat.addLast(entry);
+                    while (chat.size() > MAX_CHAT_HISTORY) chat.removeFirst();
+                }
+                broadcast(roomId, "chat|" + entry, null);   // to everyone, including the sender
+            }
             default -> { }   // ignore unknown messages
         }
     }
@@ -120,7 +159,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
         members.remove(session);
         if (members.isEmpty()) {
-            rooms.remove(roomId);   // the room's files are kept, in case people come back
+            rooms.remove(roomId);   // the room's files and chat are kept, in case people come back
         } else {
             broadcastUsers(roomId);
         }
