@@ -15,6 +15,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,7 +30,6 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     private static final int MAX_FILES = 20;
     private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
-    // NEW (chat)
     private static final int MAX_CHAT_HISTORY = 100;
     private static final int MAX_CHAT_LENGTH = 1000;
 
@@ -41,8 +41,11 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // room id -> its files (file name -> text), kept so people who join late get them
     private final Map<String, Map<String, String>> roomFiles = new ConcurrentHashMap<>();
 
-    // NEW (chat): room id -> the latest chat messages, each stored as  nickname|time|text
+    // room id -> the latest chat messages, each stored as  nickname|time|text
     private final Map<String, Deque<String>> roomChat = new ConcurrentHashMap<>();
+
+    // NEW: makes sure two people who join at the same moment do not get the same colour
+    private final Object colorLock = new Object();
 
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
@@ -61,7 +64,12 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
         session.getAttributes().put("roomId", roomId);
         session.getAttributes().put("nick", nick);
-        rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+
+        // NEW: give this person the lowest colour number nobody in the room has yet
+        synchronized (colorLock) {
+            session.getAttributes().put("color", pickColor(roomId));
+            rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+        }
 
         // Send the newcomer the list of files, then the text of each one
         Map<String, String> files = roomFiles.computeIfAbsent(roomId,
@@ -73,7 +81,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         send(session, "files|" + String.join(",", snapshot.keySet()));
         snapshot.forEach((name, text) -> send(session, "code|" + name + "|" + text));
 
-        // NEW (chat): send the newcomer the recent chat messages
+        // Send the newcomer the recent chat messages ("chathist" = old messages, no pop-up or sound)
         Deque<String> chat = roomChat.get(roomId);
         if (chat != null) {
             List<String> history;
@@ -81,7 +89,6 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 history = new ArrayList<>(chat);
             }
             for (String entry : history) {
-//                send(session, "chat|" + entry);
                 send(session, "chathist|" + entry);
             }
         }
@@ -130,7 +137,6 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                     broadcast(roomId, "delfile|" + payload, session);
                 }
             }
-            // NEW (chat)
             case "chat" -> {
                 String text = payload.strip();
                 if (text.isEmpty()) return;
@@ -166,14 +172,30 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    // NEW: the smallest colour number (0, 1, 2, ...) that nobody in the room is using
+    private int pickColor(String roomId) {
+        Set<Integer> used = new HashSet<>();
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members != null) {
+            for (WebSocketSession s : members) {
+                Object color = s.getAttributes().get("color");
+                if (color instanceof Integer number) used.add(number);
+            }
+        }
+        int color = 0;
+        while (used.contains(color)) color++;
+        return color;
+    }
+
+    // NEW: the list now carries each person's colour number:  users|Ayan:0,Sam:1
     private void broadcastUsers(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
 
-        String names = members.stream()
-                .map(s -> (String) s.getAttributes().get("nick"))
+        String entries = members.stream()
+                .map(s -> s.getAttributes().get("nick") + ":" + s.getAttributes().get("color"))
                 .collect(Collectors.joining(","));
-        broadcast(roomId, "users|" + names, null);
+        broadcast(roomId, "users|" + entries, null);
     }
 
     // Send a text to everyone in the room, except one session (pass null to include everyone)
@@ -202,9 +224,9 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         return value == null ? null : UriUtils.decode(value, StandardCharsets.UTF_8);
     }
 
-    // Our messages use "|" and "," as separators, so remove them from nicknames
+    // Our messages use "|", "," and ":" as separators, so remove them from nicknames (":" is NEW)
     private String cleanNick(String raw) {
-        String clean = raw == null ? "" : raw.replaceAll("[|,\\p{Cntrl}]", "").trim();
+        String clean = raw == null ? "" : raw.replaceAll("[|,:\\p{Cntrl}]", "").trim();
         if (clean.length() > 20) clean = clean.substring(0, 20);
         return clean.isEmpty() ? "Guest" : clean;
     }

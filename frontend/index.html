@@ -182,8 +182,27 @@
       background: var(--panel);
       border-left: 1px solid var(--border);
     }
-    #chatMessages { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
+    #chatMessages { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
     .msg { margin-bottom: 10px; }
+    .msg-system { margin: 0 0 10px; text-align: center; font-size: 12px; color: var(--muted); }
+    .new-divider {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0 0 10px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+      color: #e5534b;
+    }
+    .new-divider::before, .new-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: #e5534b;
+      opacity: .6;
+    }
     .msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--muted); }
     .msg-nick { font-weight: 600; font-size: 13px; }
     .msg-text { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -852,7 +871,8 @@
 
   /* ---------- Other people's cursors (name tags) ---------- */
 
-  const COLORS = ["#f28b82", "#fbbc04", "#5bd18b", "#4fc3f7", "#c58af9", "#ff8a65"];
+  const COLORS = ["#f28b82", "#fbbc04", "#5bd18b", "#4fc3f7", "#c58af9",
+                  "#ff8a65", "#f78fb3", "#9bd35a", "#4dd0c4", "#b0a8ff"];
   const remoteUsers = new Map();   // nickname -> { id, color, decorations, file, payload }
   let nextUserId = 0;
 
@@ -869,7 +889,7 @@
     const safeName = nick.replace(/[\\"]/g, "\\$&");   // keep the name safe inside CSS
 
     cursorStyles.textContent += `
-      .rc-${id}-sel { background: ${color}44; }
+      .rc-${id}-sel { background: color-mix(in srgb, ${color} 27%, transparent); }
       .rc-${id}-head {
         position: absolute;
         height: 100%;
@@ -959,12 +979,21 @@
   /* ---------- Chat ---------- */
 
   let unreadCount = 0;
+  let firstUnread = null;   // the first chat message we have not read yet
 
-  // Every nickname gets the same colour everywhere (cursor, file list and chat)
+  // The server gives every person in the room their own colour number, so nobody shares a colour
+  // (with more people than colours, new colours are made up)
+  const userColors = new Map();   // nickname -> colour number from the server
+
+  function colorFromNumber(n) {
+    if (n < COLORS.length) return COLORS[n];
+    return `hsl(${Math.round((n * 137.5) % 360)}, 70%, 68%)`;
+  }
+
+  // One colour per person everywhere (cursor, file list and chat).
+  // People who are not in the room right now (their old chat messages) are shown in grey.
   function colorFor(nick) {
-    let hash = 0;
-    for (const ch of nick) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-    return COLORS[hash % COLORS.length];
+    return userColors.has(nick) ? colorFromNumber(userColors.get(nick)) : "var(--muted)";
   }
 
   function addChatMessage(nick, time, text, isHistory = false) {
@@ -979,6 +1008,7 @@
 
     const who = document.createElement("span");
     who.className = "msg-nick";
+    who.dataset.nick = nick;
     who.style.color = colorFor(nick);
     who.textContent = mine ? "You" : nick;
 
@@ -1000,11 +1030,49 @@
     // Chat is closed and this is a new message from someone else:
     // count it, show a pop-up in the corner and play a sound
     if (!mine && !isHistory && chatPanel.hidden) {
+      if (!firstUnread) firstUnread = item;
       unreadCount++;
       updateBadge();
       showToast(nick, text);
       playPing();
     }
+  }
+
+  // When the list of people changes, give every chat name its current colour
+  function recolorChat() {
+    for (const el of chatMessages.querySelectorAll(".msg-nick")) {
+      el.style.color = colorFor(el.dataset.nick);
+    }
+  }
+
+  // A small line in the middle of the chat, like "Sam joined the room"
+  function addSystemMessage(text) {
+    const nearBottom = chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight < 60;
+
+    const line = document.createElement("div");
+    line.className = "msg-system";
+    line.textContent = text;
+    chatMessages.appendChild(line);
+
+    if (nearBottom) chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
+
+  let knownUsers = null;   // who was in the room at the last update (null until the first one)
+
+  function announceJoinsAndLeaves(names) {
+    // The very first list is only "who is here already", so it gets no announcements
+    if (knownUsers) {
+      for (const name of names) {
+        if (!knownUsers.has(name) && name !== nickname) {
+          addSystemMessage(`${name} joined the room`);
+          if (chatPanel.hidden) showToast(name, "joined the room");   // pop-up, but no sound
+        }
+      }
+      for (const name of knownUsers) {
+        if (!names.includes(name)) addSystemMessage(`${name} left the room`);
+      }
+    }
+    knownUsers = new Set(names);
   }
 
   const MAX_BADGE = 9;   // more unread messages than this are shown as "9+"
@@ -1018,11 +1086,28 @@
   function setChatVisible(visible) {
     chatPanel.hidden = !visible;
     chatBtn.setAttribute("aria-expanded", String(visible));
+
+    // The "New messages" line only lives while the chat is open
+    const oldDivider = chatMessages.querySelector(".new-divider");
+    if (oldDivider) oldDivider.remove();
+
     if (visible) {
+      toastsEl.replaceChildren();   // the pop-ups are no longer needed
+
+      if (firstUnread && firstUnread.isConnected) {
+        // Jump to the first message we have not read, and mark where the new ones start
+        const divider = document.createElement("div");
+        divider.className = "new-divider";
+        divider.textContent = "New messages";
+        chatMessages.insertBefore(divider, firstUnread);
+        chatMessages.scrollTop = divider.offsetTop - 8;
+      } else {
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+      }
+
+      firstUnread = null;
       unreadCount = 0;
       updateBadge();
-      toastsEl.replaceChildren();   // the pop-ups are no longer needed
-      chatMessages.scrollTop = chatMessages.scrollHeight;
     }
   }
 
@@ -1139,7 +1224,20 @@
 
   /* ---------- Presence and typing tag ---------- */
 
-  function showUsers(names) {
+  function showUsers(entries) {
+    // Each entry looks like  Sam:2  (nickname, then the colour number the server gave them)
+    const names = [];
+    userColors.clear();
+    for (const entry of entries) {
+      const i = entry.lastIndexOf(":");
+      const name = i > 0 ? entry.slice(0, i) : entry;
+      const number = i > 0 ? Number(entry.slice(i + 1)) : names.length;
+      names.push(name);
+      userColors.set(name, Number.isInteger(number) ? number : names.length - 1);
+    }
+    announceJoinsAndLeaves(names);   // "Sam joined the room" lines in the chat
+    recolorChat();                   // old chat messages get the right colours
+
     const labels = names.map((n) => (n === nickname ? `${n} (you)` : n));
     usersEl.textContent = "In room: " + labels.join(", ");
 
