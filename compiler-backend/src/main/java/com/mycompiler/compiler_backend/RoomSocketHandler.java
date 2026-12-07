@@ -81,7 +81,8 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 history = new ArrayList<>(chat);
             }
             for (String entry : history) {
-                send(session, "chat|" + entry);
+//                send(session, "chat|" + entry);
+                send(session, "chathist|" + entry);
             }
         }
 
