@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -33,6 +35,8 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     private static final int MAX_CHAT_HISTORY = 100;
     private static final int MAX_CHAT_LENGTH = 1000;
 
+    private static final int MAX_SIGNAL_LENGTH = 50_000;   // NEW: voice setup messages are a few KB
+
     private final RoomService roomService;
 
     // room id -> the live connections inside that room
@@ -44,8 +48,11 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // room id -> the latest chat messages, each stored as  nickname|time|text
     private final Map<String, Deque<String>> roomChat = new ConcurrentHashMap<>();
 
-    // NEW: makes sure two people who join at the same moment do not get the same colour
-    private final Object colorLock = new Object();
+    // Makes sure two people who join at the same moment get different names and colours
+    private final Object joinLock = new Object();
+
+    // NEW: counts voice joins, so the list of people in voice is in the order they joined
+    private final AtomicLong voiceCounter = new AtomicLong();
 
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
@@ -55,21 +62,24 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
         String roomId = param(session, "room");
-        String nick = cleanNick(param(session, "nick"));
 
         if (roomId == null || !roomService.exists(roomId)) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("Room not found"));
             return;
         }
 
-        session.getAttributes().put("roomId", roomId);
-        session.getAttributes().put("nick", nick);
-
-        // NEW: give this person the lowest colour number nobody in the room has yet
-        synchronized (colorLock) {
+        String nick;
+        synchronized (joinLock) {
+            // NEW: if the name is already taken in this room, a number is added (Ayan -> Ayan2)
+            nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
+            session.getAttributes().put("roomId", roomId);
+            session.getAttributes().put("nick", nick);
             session.getAttributes().put("color", pickColor(roomId));
             rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
         }
+
+        // NEW: tell the person their final nickname (it may differ from what they typed)
+        send(session, "you|" + nick);
 
         // Send the newcomer the list of files, then the text of each one
         Map<String, String> files = roomFiles.computeIfAbsent(roomId,
@@ -92,6 +102,9 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 send(session, "chathist|" + entry);
             }
         }
+
+        // NEW: who is in voice right now
+        send(session, "voicelist|" + voiceNames(roomId));
 
         broadcastUsers(roomId);
     }
@@ -152,6 +165,35 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 }
                 broadcast(roomId, "chat|" + entry, null);   // to everyone, including the sender
             }
+            // NEW: someone joins or leaves the voice call
+            case "voice" -> {
+                if (payload.equals("join")) {
+                    session.getAttributes().put("voiceOrder", voiceCounter.incrementAndGet());
+                } else if (payload.equals("leave")) {
+                    session.getAttributes().remove("voiceOrder");
+                } else {
+                    return;
+                }
+                broadcast(roomId, "voicelist|" + voiceNames(roomId), null);
+            }
+            // NEW: a private message for one person (used to set up voice connections).
+            // payload = toNickname|data   ->   the target receives  signal|fromNickname|data
+            case "signal" -> {
+                int bar = payload.indexOf('|');
+                if (bar < 0 || payload.length() > MAX_SIGNAL_LENGTH) return;
+
+                String to = payload.substring(0, bar);
+                String data = payload.substring(bar + 1);
+                String from = (String) session.getAttributes().get("nick");
+
+                Set<WebSocketSession> members = rooms.get(roomId);
+                if (members == null) return;
+                for (WebSocketSession s : members) {
+                    if (to.equals(s.getAttributes().get("nick"))) {
+                        send(s, "signal|" + from + "|" + data);
+                    }
+                }
+            }
             default -> { }   // ignore unknown messages
         }
     }
@@ -169,10 +211,28 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             rooms.remove(roomId);   // the room's files and chat are kept, in case people come back
         } else {
             broadcastUsers(roomId);
+            broadcast(roomId, "voicelist|" + voiceNames(roomId), null);   // NEW: they may have been in voice
         }
     }
 
-    // NEW: the smallest colour number (0, 1, 2, ...) that nobody in the room is using
+    // NEW: the nickname, or the nickname with a number added if someone in the room already has it
+    private String uniqueNick(String roomId, String nick) {
+        Set<String> taken = new HashSet<>();
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members != null) {
+            for (WebSocketSession s : members) {
+                taken.add((String) s.getAttributes().get("nick"));
+            }
+        }
+        if (!taken.contains(nick)) return nick;
+
+        String base = nick.length() > 17 ? nick.substring(0, 17) : nick;
+        int number = 2;
+        while (taken.contains(base + number)) number++;
+        return base + number;
+    }
+
+    // The smallest colour number (0, 1, 2, ...) that nobody in the room is using
     private int pickColor(String roomId) {
         Set<Integer> used = new HashSet<>();
         Set<WebSocketSession> members = rooms.get(roomId);
@@ -187,7 +247,19 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         return color;
     }
 
-    // NEW: the list now carries each person's colour number:  users|Ayan:0,Sam:1
+    // NEW: nicknames of everyone in voice, in the order they joined:  Ayan,Sam
+    private String voiceNames(String roomId) {
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members == null) return "";
+
+        return members.stream()
+                .filter(s -> s.getAttributes().get("voiceOrder") instanceof Long)
+                .sorted(Comparator.comparingLong((WebSocketSession s) -> (Long) s.getAttributes().get("voiceOrder")))
+                .map(s -> (String) s.getAttributes().get("nick"))
+                .collect(Collectors.joining(","));
+    }
+
+    // The list carries each person's colour number:  users|Ayan:0,Sam:1
     private void broadcastUsers(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
@@ -224,7 +296,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         return value == null ? null : UriUtils.decode(value, StandardCharsets.UTF_8);
     }
 
-    // Our messages use "|", "," and ":" as separators, so remove them from nicknames (":" is NEW)
+    // Our messages use "|", "," and ":" as separators, so remove them from nicknames
     private String cleanNick(String raw) {
         String clean = raw == null ? "" : raw.replaceAll("[|,:\\p{Cntrl}]", "").trim();
         if (clean.length() > 20) clean = clean.substring(0, 20);
