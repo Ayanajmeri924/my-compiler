@@ -34,8 +34,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
     private static final int MAX_CHAT_HISTORY = 100;
     private static final int MAX_CHAT_LENGTH = 1000;
-
-    private static final int MAX_SIGNAL_LENGTH = 50_000;   // NEW: voice setup messages are a few KB
+    private static final int MAX_SIGNAL_LENGTH = 50_000;
 
     private final RoomService roomService;
 
@@ -51,14 +50,14 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // Makes sure two people who join at the same moment get different names and colours
     private final Object joinLock = new Object();
 
-    // NEW: counts voice joins, so the list of people in voice is in the order they joined
+    // Counts voice joins, so the list of people in voice is in the order they joined
     private final AtomicLong voiceCounter = new AtomicLong();
 
     public RoomSocketHandler(RoomService roomService) {
         this.roomService = roomService;
     }
 
-    // Someone connects: ws://localhost:8080/ws?room=abc123&nick=Ayan
+    // Someone connects: ws://localhost:8080/ws?room=abc123&nick=Ayan&key=...
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
         String roomId = param(session, "room");
@@ -68,18 +67,26 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             return;
         }
 
+        // NEW (roles): the key decides who you are. A wrong or missing key means no entry.
+        RoomService.Role role = roomService.roleFor(roomId, param(session, "key"));
+        if (role == null) {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("No access"));
+            return;
+        }
+
         String nick;
         synchronized (joinLock) {
-            // NEW: if the name is already taken in this room, a number is added (Ayan -> Ayan2)
+            // If the name is already taken in this room, a number is added (Ayan -> Ayan2)
             nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
             session.getAttributes().put("roomId", roomId);
             session.getAttributes().put("nick", nick);
+            session.getAttributes().put("role", role);   // NEW (roles)
             session.getAttributes().put("color", pickColor(roomId));
             rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
         }
 
-        // NEW: tell the person their final nickname (it may differ from what they typed)
-        send(session, "you|" + nick);
+        // Tell the person their final nickname and their role
+        send(session, "you|" + nick + "|" + role.name().toLowerCase());   // NEW (roles): role added
 
         // Send the newcomer the list of files, then the text of each one
         Map<String, String> files = roomFiles.computeIfAbsent(roomId,
@@ -103,7 +110,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             }
         }
 
-        // NEW: who is in voice right now
+        // Who is in voice right now
         send(session, "voicelist|" + voiceNames(roomId));
 
         broadcastUsers(roomId);
@@ -115,12 +122,17 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         String roomId = (String) session.getAttributes().get("roomId");
         if (roomId == null) return;
 
+        // NEW (roles): viewers can read, chat and talk, but their edits are ignored
+        RoomService.Role role = (RoomService.Role) session.getAttributes().get("role");
+        boolean canEdit = role == RoomService.Role.OWNER || role == RoomService.Role.EDITOR;
+
         String[] parts = message.getPayload().split("\\|", 2);
         String type = parts[0];
         String payload = parts.length > 1 ? parts[1] : "";
 
         switch (type) {
             case "typing" -> {
+                if (!canEdit) return;
                 String nick = (String) session.getAttributes().get("nick");
                 broadcast(roomId, "typing|" + nick, session);
             }
@@ -129,6 +141,8 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 broadcast(roomId, "cursor|" + nick + "|" + payload, session);
             }
             case "code" -> {
+                if (!canEdit) return;   // NEW (roles)
+
                 // payload = fileName|text   (a new file name creates the file)
                 int bar = payload.indexOf('|');
                 if (bar < 0) return;
@@ -144,6 +158,8 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 broadcast(roomId, "code|" + name + "|" + text, session);
             }
             case "delfile" -> {
+                if (!canEdit) return;   // NEW (roles)
+
                 Map<String, String> files = roomFiles.get(roomId);
                 // a room always keeps at least one file
                 if (files != null && files.size() > 1 && files.remove(payload) != null) {
@@ -165,7 +181,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 }
                 broadcast(roomId, "chat|" + entry, null);   // to everyone, including the sender
             }
-            // NEW: someone joins or leaves the voice call
+            // Someone joins or leaves the voice call
             case "voice" -> {
                 if (payload.equals("join")) {
                     session.getAttributes().put("voiceOrder", voiceCounter.incrementAndGet());
@@ -176,7 +192,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 }
                 broadcast(roomId, "voicelist|" + voiceNames(roomId), null);
             }
-            // NEW: a private message for one person (used to set up voice connections).
+            // A private message for one person (used to set up voice connections).
             // payload = toNickname|data   ->   the target receives  signal|fromNickname|data
             case "signal" -> {
                 int bar = payload.indexOf('|');
@@ -211,11 +227,11 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             rooms.remove(roomId);   // the room's files and chat are kept, in case people come back
         } else {
             broadcastUsers(roomId);
-            broadcast(roomId, "voicelist|" + voiceNames(roomId), null);   // NEW: they may have been in voice
+            broadcast(roomId, "voicelist|" + voiceNames(roomId), null);
         }
     }
 
-    // NEW: the nickname, or the nickname with a number added if someone in the room already has it
+    // The nickname, or the nickname with a number added if someone in the room already has it
     private String uniqueNick(String roomId, String nick) {
         Set<String> taken = new HashSet<>();
         Set<WebSocketSession> members = rooms.get(roomId);
@@ -247,7 +263,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         return color;
     }
 
-    // NEW: nicknames of everyone in voice, in the order they joined:  Ayan,Sam
+    // Nicknames of everyone in voice, in the order they joined:  Ayan,Sam
     private String voiceNames(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return "";
@@ -259,13 +275,14 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 .collect(Collectors.joining(","));
     }
 
-    // The list carries each person's colour number:  users|Ayan:0,Sam:1
+    // NEW (roles): each entry now also carries the role:  users|Ayan:0:owner,Sam:1:viewer
     private void broadcastUsers(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
 
         String entries = members.stream()
-                .map(s -> s.getAttributes().get("nick") + ":" + s.getAttributes().get("color"))
+                .map(s -> s.getAttributes().get("nick") + ":" + s.getAttributes().get("color") + ":"
+                        + ((RoomService.Role) s.getAttributes().get("role")).name().toLowerCase())
                 .collect(Collectors.joining(","));
         broadcast(roomId, "users|" + entries, null);
     }
