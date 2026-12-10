@@ -12,11 +12,14 @@ import java.util.Map;
 public class RoomController {
 
     public record OwnerRequest(String ownerKey) {}
+    public record EmailInviteRequest(String ownerKey, String email, String role) {}
 
     private final RoomService roomService;
+    private final EmailInviteService emailInviteService;
 
-    public RoomController(RoomService roomService) {
+    public RoomController(RoomService roomService, EmailInviteService emailInviteService) {
         this.roomService = roomService;
+        this.emailInviteService = emailInviteService;
     }
 
     // POST /api/rooms  ->  {"roomId":"x7k2m9","ownerKey":"..."}
@@ -47,5 +50,14 @@ public class RoomController {
         if (keys == null) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
 
         return ResponseEntity.ok(keys);
+    }
+
+    // NEW: POST /api/rooms/x7k2m9/invite-email  with {"ownerKey":"...","email":"...","role":"editor"}
+    @PostMapping("/{roomId}/invite-email")
+    public ResponseEntity<Map<String, String>> inviteByEmail(@PathVariable String roomId,
+                                                             @RequestBody EmailInviteRequest request) {
+        EmailInviteService.Result result =
+                emailInviteService.send(roomId, request.ownerKey(), request.email(), request.role());
+        return ResponseEntity.status(result.status()).body(Map.of("message", result.message()));
     }
 }

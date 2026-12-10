@@ -257,6 +257,16 @@
           border-radius: 6px;
         }
         .dlg-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
+        .dlg-row select {
+          padding: 6px 8px;
+          font: inherit;
+          color: var(--text);
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        }
+        .dlg-row input[type="email"] { font-family: inherit; }
+        .dlg-status { min-height: 1.3em; margin: 6px 0 0; font-size: 13px; color: var(--muted); }
 
         /* Voice bar */
         #voiceBar {
@@ -395,6 +405,17 @@
         <input id="viewerLink" type="text" readonly>
         <button id="copyViewerBtn">Copy</button>
     </div>
+
+    <label for="inviteEmail">Invite by email <span class="dlg-hint">sends the link for the role you choose</span></label>
+    <div class="dlg-row">
+        <input id="inviteEmail" type="email" placeholder="friend@example.com" autocomplete="off">
+        <select id="inviteRole" aria-label="Role for the invited person">
+            <option value="editor">Editor</option>
+            <option value="viewer">Viewer</option>
+        </select>
+        <button id="sendInviteBtn">Send</button>
+    </div>
+    <p id="inviteStatus" class="dlg-status" role="status"></p>
 
     <div class="dlg-actions">
         <button id="shareCloseBtn">Close</button>
@@ -865,6 +886,7 @@
         const base = location.href.split("#")[0].split("?")[0];
         editorLinkEl.value = `${base}?room=${roomId}&key=${keys.editorKey}`;
         viewerLinkEl.value = `${base}?room=${roomId}&key=${keys.viewerKey}`;
+        inviteStatusEl.textContent = "";
         shareDialog.showModal();
       } catch (err) {
         showBanner("Only the room owner can create invite links.");
@@ -885,6 +907,39 @@
     document.getElementById("copyEditorBtn").addEventListener("click", (e) => copyLink(editorLinkEl, e.currentTarget));
     document.getElementById("copyViewerBtn").addEventListener("click", (e) => copyLink(viewerLinkEl, e.currentTarget));
     document.getElementById("shareCloseBtn").addEventListener("click", () => shareDialog.close());
+
+    // Invite by email: the server sends the mail, and only if we hold the owner key
+    const inviteEmailEl = document.getElementById("inviteEmail");
+    const inviteRoleEl = document.getElementById("inviteRole");
+    const inviteStatusEl = document.getElementById("inviteStatus");
+    const sendInviteBtn = document.getElementById("sendInviteBtn");
+
+    async function sendInvite() {
+      inviteStatusEl.textContent = "Sending...";
+      sendInviteBtn.disabled = true;
+      try {
+        const res = await fetch(`${API_BASE}/rooms/${encodeURIComponent(roomId)}/invite-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ownerKey: roomKey, email: inviteEmailEl.value, role: inviteRoleEl.value })
+        });
+        const data = await res.json().catch(() => ({}));
+        inviteStatusEl.textContent = data.message || (res.ok ? "Invitation sent." : "Could not send the invitation.");
+        if (res.ok) inviteEmailEl.value = "";
+      } catch (err) {
+        inviteStatusEl.textContent = "Could not reach the backend.";
+      } finally {
+        sendInviteBtn.disabled = false;
+      }
+    }
+
+    sendInviteBtn.addEventListener("click", sendInvite);
+    inviteEmailEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        sendInvite();
+      }
+    });
 
     // When the page opens with ?room=..., check the room exists, ask for a nickname, then connect
     async function joinRoom() {
