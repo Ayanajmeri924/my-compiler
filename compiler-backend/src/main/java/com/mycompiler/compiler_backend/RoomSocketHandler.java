@@ -296,7 +296,29 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             if (s != except) send(s, text);
         }
     }
+    // Is there a connected person with this nickname in this room?
+    public boolean hasMember(String roomId, String nick) {
+        if (roomId == null || nick == null) return false;
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members == null) return false;
 
+        for (WebSocketSession s : members) {
+            if (nick.equals(s.getAttributes().get("nick"))) return true;
+        }
+        return false;
+    }
+
+    // Send a text to everyone in the room except the person with this nickname
+    public void broadcastExceptNick(String roomId, String text, String exceptNick) {
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members == null) return;
+
+        for (WebSocketSession s : members) {
+            if (exceptNick == null || !exceptNick.equals(s.getAttributes().get("nick"))) {
+                send(s, text);
+            }
+        }
+    }
     private void send(WebSocketSession session, String text) {
         if (!session.isOpen()) return;
         try {

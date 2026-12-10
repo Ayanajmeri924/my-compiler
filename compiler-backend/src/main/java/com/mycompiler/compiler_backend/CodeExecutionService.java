@@ -25,13 +25,14 @@ public class CodeExecutionService {
 
     private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
-    // Everything needed to start a run: the folder with the files, and the docker command
-    public record PreparedRun(Path dir, List<String> command, String containerName, long createdAt) {}
+    // Everything needed to start a run. roomId and runner are null when someone runs code alone.
+    public record PreparedRun(Path dir, List<String> command, String containerName, long createdAt,
+                              String roomId, String runner, String entry) {}
 
     private final Map<String, PreparedRun> pending = new ConcurrentHashMap<>();
     private final AtomicInteger activeRuns = new AtomicInteger();
 
-    public StartResponse prepare(String entry, List<RunRequest.SourceFile> files) {
+    public StartResponse prepare(String entry, List<RunRequest.SourceFile> files, String roomId, String runner) {
         purgeStale();
 
         // 1. Check the request
@@ -98,7 +99,8 @@ public class CodeExecutionService {
             command.addAll(runCommand);
 
             String runId = UUID.randomUUID().toString();
-            pending.put(runId, new PreparedRun(dir, command, containerName, System.currentTimeMillis()));
+            pending.put(runId, new PreparedRun(dir, command, containerName, System.currentTimeMillis(),
+                    roomId, runner, entry));
             return new StartResponse(runId, null);
 
         } catch (IOException e) {

@@ -732,6 +732,7 @@
     //  2. We open a live connection for that run. The program's output streams in as it prints,
     //     and every line we type in the terminal is sent to the program's input.
     let runSocket = null;
+    let watchedRun = null;   // the run of another person that we are watching (shared terminal)
 
     function appendOutput(text) {
       output.appendChild(document.createTextNode(text));
@@ -766,7 +767,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             entry: activeFile,
-            files: [...files].map(([name, model]) => ({ name, content: model.getValue() }))
+            files: [...files].map(([name, model]) => ({ name, content: model.getValue() })),
+            roomId: roomId,          // null when working alone
+            key: roomKey,
+            nickname: nickname
           })
         });
         const result = await response.json();
@@ -1077,6 +1081,24 @@
         case "signal": {    // a private message from another person's browser: signal|from|data
           const k = payload.indexOf("|");
           if (k > 0) handleSignal(payload.slice(0, k), payload.slice(k + 1));
+          break;
+        }
+        // Shared terminal: someone else runs a program and everyone in the room watches
+        case "runstart": {   // runstart|id|nickname|file
+          const [shareId, who, file] = payload.split("|");
+          if (runSocket) break;            // we are running something ourselves, keep our own terminal
+          watchedRun = shareId;
+          showOutput(`${who} is running ${file}\n\n`);
+          break;
+        }
+        case "runout": {     // runout|id|text
+          const k = payload.indexOf("|");
+          if (!runSocket && payload.slice(0, k) === watchedRun) appendOutput(payload.slice(k + 1));
+          break;
+        }
+        case "runexit": {    // runexit|id|exit code
+          const [shareId, code] = payload.split("|");
+          if (!runSocket && shareId === watchedRun) appendOutput(`\n[Program finished with exit code ${code}]\n`);
           break;
         }
         case "cursor": {

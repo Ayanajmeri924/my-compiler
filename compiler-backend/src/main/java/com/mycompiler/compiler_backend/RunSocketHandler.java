@@ -15,6 +15,7 @@ import java.io.Reader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,6 +29,7 @@ public class RunSocketHandler extends TextWebSocketHandler {
     private static final int MAX_INPUT_CHARS = 10_000;
 
     private final CodeExecutionService executionService;
+    private final RoomSocketHandler roomHandler;          // NEW (shared): used to show the run to the room
 
     // websocket session id -> the program running for that connection
     private final Map<String, LiveRun> liveRuns = new ConcurrentHashMap<>();
@@ -36,6 +38,7 @@ public class RunSocketHandler extends TextWebSocketHandler {
         final Process process;
         final OutputStream stdin;                       // what we type goes in here
         final CodeExecutionService.PreparedRun run;
+        final String shareId = UUID.randomUUID().toString().substring(0, 8);   // NEW (shared): names this run for watchers
         final AtomicInteger inputChars = new AtomicInteger();
         final AtomicBoolean cleanedUp = new AtomicBoolean();
 
@@ -46,8 +49,9 @@ public class RunSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    public RunSocketHandler(CodeExecutionService executionService) {
+    public RunSocketHandler(CodeExecutionService executionService, RoomSocketHandler roomHandler) {
         this.executionService = executionService;
+        this.roomHandler = roomHandler;
     }
 
     // The browser connects: ws://localhost:8080/run-ws?id=<run id>
@@ -80,6 +84,10 @@ public class RunSocketHandler extends TextWebSocketHandler {
 
         LiveRun live = new LiveRun(process, run);
         liveRuns.put(session.getId(), live);
+
+        // NEW (shared): tell everyone else in the room that this person started a program
+        shareToRoom(live, "runstart|" + live.shareId + "|" + run.runner() + "|" + run.entry());
+
         startOutputPump(session, live);
         startWatchdog(session, live);
     }
@@ -100,6 +108,8 @@ public class RunSocketHandler extends TextWebSocketHandler {
                 try {
                     live.stdin.write((payload + "\n").getBytes(StandardCharsets.UTF_8));
                     live.stdin.flush();
+                    // NEW (shared): watchers see what was typed too
+                    shareToRoom(live, "runout|" + live.shareId + "|" + payload + "\n");
                 } catch (IOException ignored) {
                     // the program has already finished
                 }
@@ -108,7 +118,7 @@ public class RunSocketHandler extends TextWebSocketHandler {
                 try { live.stdin.close(); } catch (IOException ignored) { }
             }
             case "stop" -> {
-                send(session, "out|\n[Stopped]\n");
+                emit(session, live, "\n[Stopped]\n");
                 kill(live);
             }
             default -> { }
@@ -132,11 +142,11 @@ public class RunSocketHandler extends TextWebSocketHandler {
                 while ((n = reader.read(buffer)) != -1) {
                     total += n;
                     if (total > MAX_OUTPUT_CHARS) {
-                        send(session, "out|\n[Too much output, the program was stopped]\n");
+                        emit(session, live, "\n[Too much output, the program was stopped]\n");
                         kill(live);
                         break;
                     }
-                    send(session, "out|" + new String(buffer, 0, n));
+                    emit(session, live, new String(buffer, 0, n));
                 }
             } catch (IOException ignored) { }
 
@@ -146,6 +156,7 @@ public class RunSocketHandler extends TextWebSocketHandler {
             } catch (InterruptedException ignored) { }
 
             send(session, "exit|" + exitCode);
+            shareToRoom(live, "runexit|" + live.shareId + "|" + exitCode);   // NEW (shared)
             cleanup(session, live);
             closeQuietly(session);
         });
@@ -158,13 +169,25 @@ public class RunSocketHandler extends TextWebSocketHandler {
         Thread watchdog = new Thread(() -> {
             try {
                 if (!live.process.waitFor(MAX_RUN_SECONDS, TimeUnit.SECONDS)) {
-                    send(session, "out|\n[Stopped: a run can last at most " + MAX_RUN_SECONDS + " seconds]\n");
+                    emit(session, live, "\n[Stopped: a run can last at most " + MAX_RUN_SECONDS + " seconds]\n");
                     kill(live);
                 }
             } catch (InterruptedException ignored) { }
         });
         watchdog.setDaemon(true);
         watchdog.start();
+    }
+
+    // NEW (shared): send text to the person who ran the program, and copy it to the rest of the room
+    private void emit(WebSocketSession session, LiveRun live, String text) {
+        send(session, "out|" + text);
+        shareToRoom(live, "runout|" + live.shareId + "|" + text);
+    }
+
+    // NEW (shared): send a message to everyone in the room except the person running the program
+    private void shareToRoom(LiveRun live, String message) {
+        if (live.run.roomId() == null) return;   // running alone, nobody to share with
+        roomHandler.broadcastExceptNick(live.run.roomId(), message, live.run.runner());
     }
 
     // Killing the docker command is not enough, the container itself must be removed too
