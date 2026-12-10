@@ -856,6 +856,10 @@
     createRoomBtn.addEventListener("click", async () => {
       try {
         const res = await fetch(`${API_BASE}/rooms`, { method: "POST" });
+        if (res.status === 429) {
+          showBanner("You have created too many rooms. Please try again in a while.");
+          return;
+        }
         const data = await res.json();
         // The owner key is a secret that proves we created this room. It stays in this browser only.
         try { localStorage.setItem("ownerKey:" + data.roomId, data.ownerKey); } catch (e) { /* storage blocked */ }

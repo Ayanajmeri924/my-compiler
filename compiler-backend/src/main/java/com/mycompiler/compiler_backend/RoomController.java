@@ -1,5 +1,6 @@
 package com.mycompiler.compiler_backend;
 
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -8,30 +9,42 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/rooms")
-@CrossOrigin(origins = "*")
 public class RoomController {
+
+    private static final int MAX_ROOMS_PER_HOUR = 10;
+    private static final int MAX_CHECKS_PER_MINUTE = 60;
 
     public record OwnerRequest(String ownerKey) {}
     public record EmailInviteRequest(String ownerKey, String email, String role) {}
 
     private final RoomService roomService;
     private final EmailInviteService emailInviteService;
+    private final RateLimiter rateLimiter;
 
-    public RoomController(RoomService roomService, EmailInviteService emailInviteService) {
+    public RoomController(RoomService roomService, EmailInviteService emailInviteService, RateLimiter rateLimiter) {
         this.roomService = roomService;
         this.emailInviteService = emailInviteService;
+        this.rateLimiter = rateLimiter;
     }
 
-    // POST /api/rooms  ->  {"roomId":"x7k2m9","ownerKey":"..."}
+    // POST /api/rooms  ->  {"roomId":"x7k2m9","ownerKey":"..."}   (429 if this visitor creates too many)
     @PostMapping
-    public RoomService.RoomKeys create() {
-        return roomService.createRoom();
+    public ResponseEntity<RoomService.RoomKeys> create(HttpServletRequest http) {
+        if (!rateLimiter.allow("create-room", http.getRemoteAddr(), MAX_ROOMS_PER_HOUR, 3_600_000L)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
+        }
+        return ResponseEntity.ok(roomService.createRoom());
     }
 
     // GET /api/rooms/x7k2m9?key=...  ->  200 {"role":"owner"}, 403 wrong or missing key, 404 no such room
     @GetMapping("/{roomId}")
     public ResponseEntity<Map<String, String>> check(@PathVariable String roomId,
-                                                     @RequestParam(required = false) String key) {
+                                                     @RequestParam(required = false) String key,
+                                                     HttpServletRequest http) {
+        // Also makes guessing keys useless: only a few attempts per minute
+        if (!rateLimiter.allow("check-room", http.getRemoteAddr(), MAX_CHECKS_PER_MINUTE, 60_000L)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
+        }
         if (!roomService.exists(roomId)) return ResponseEntity.notFound().build();
 
         RoomService.Role role = roomService.roleFor(roomId, key);
@@ -52,7 +65,7 @@ public class RoomController {
         return ResponseEntity.ok(keys);
     }
 
-    // NEW: POST /api/rooms/x7k2m9/invite-email  with {"ownerKey":"...","email":"...","role":"editor"}
+    // POST /api/rooms/x7k2m9/invite-email  with {"ownerKey":"...","email":"...","role":"editor"}
     @PostMapping("/{roomId}/invite-email")
     public ResponseEntity<Map<String, String>> inviteByEmail(@PathVariable String roomId,
                                                              @RequestBody EmailInviteRequest request) {
