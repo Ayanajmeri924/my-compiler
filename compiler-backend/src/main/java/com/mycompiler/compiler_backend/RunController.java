@@ -2,7 +2,10 @@ package com.mycompiler.compiler_backend;
 
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.web.bind.annotation.*;
+
+import java.security.Principal;
 
 @RestController
 @RequestMapping("/api")
@@ -15,22 +18,28 @@ public class RunController {
     private final RoomSocketHandler roomHandler;
     private final RateLimiter rateLimiter;
     private final boolean allowSoloRun;
+    private final boolean runEnabled;
 
     public RunController(CodeExecutionService executionService,
                          RoomService roomService,
                          RoomSocketHandler roomHandler,
                          RateLimiter rateLimiter,
-                         @Value("${app.allow-solo-run:true}") boolean allowSoloRun) {
+                         @Value("${app.allow-solo-run:true}") boolean allowSoloRun,
+                         @Value("${app.run-enabled:true}") boolean runEnabled) {
         this.executionService = executionService;
         this.roomService = roomService;
         this.roomHandler = roomHandler;
         this.rateLimiter = rateLimiter;
         this.allowSoloRun = allowSoloRun;
+        this.runEnabled = runEnabled;
     }
 
     // Step 1 of a run: check the files, prepare everything, hand back a run id
     @PostMapping("/run/start")
-    public StartResponse start(@RequestBody RunRequest request, HttpServletRequest http) {
+    public StartResponse start(@RequestBody RunRequest request, HttpServletRequest http, Principal principal) {
+        if (!runEnabled) {
+            return new StartResponse(null, "Running code is turned off on this server.");
+        }
         if (!rateLimiter.allow("run", http.getRemoteAddr(), MAX_RUNS_PER_10_MINUTES, 600_000L)) {
             return new StartResponse(null, "You are starting programs too fast. Please wait a moment.");
         }
@@ -49,9 +58,14 @@ public class RunController {
             }
             roomId = request.roomId();
             runner = request.nickname();
-        } else if (!allowSoloRun) {
-            // On a public server, running code outside a room is switched off
-            return new StartResponse(null, "Create or join a room to run code.");
+        } else {
+            // Outside a room: it can be switched off, and it needs a login
+            if (!allowSoloRun) {
+                return new StartResponse(null, "Create or join a room to run code.");
+            }
+            if (principal == null || principal instanceof AnonymousAuthenticationToken) {
+                return new StartResponse(null, "Log in to run code outside a room.");
+            }
         }
 
         return executionService.prepare(request.entry(), request.files(), roomId, runner);

@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Log in - CodeRoom</title>
+    <style>
+        :root {
+          --bg: #1e1e1e;
+          --panel: #252526;
+          --border: #3c3c3c;
+          --text: #d4d4d4;
+          --muted: #8b8b8b;
+          --accent: #3fb68b;
+          --error: #f28b82;
+        }
+        * { box-sizing: border-box; }
+        html, body { height: 100%; margin: 0; }
+        body {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 16px;
+          background: var(--bg);
+          color: var(--text);
+          font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+        .card {
+          width: min(400px, 100%);
+          padding: 28px 24px;
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+        }
+        h1 { margin: 0 0 4px; font-size: 22px; }
+        .sub { margin: 0 0 18px; font-size: 14px; line-height: 1.4; color: var(--muted); }
+
+        .tabs { display: flex; gap: 4px; margin-bottom: 8px; border-bottom: 1px solid var(--border); }
+        .tab {
+          flex: 1;
+          padding: 8px;
+          font: inherit;
+          color: var(--muted);
+          background: none;
+          border: none;
+          border-bottom: 2px solid transparent;
+          cursor: pointer;
+        }
+        .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+
+        label { display: block; margin: 12px 0 4px; font-size: 13px; font-weight: 600; }
+        input {
+          width: 100%;
+          padding: 9px 10px;
+          font: inherit;
+          color: var(--text);
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        }
+        input:focus-visible, .tab:focus-visible, button:focus-visible, a:focus-visible {
+          outline: 2px solid var(--accent);
+          outline-offset: 2px;
+        }
+        .hint { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+        #message { min-height: 1.4em; margin: 12px 0 0; font-size: 13px; color: var(--error); }
+
+        .submit {
+          width: 100%;
+          margin-top: 8px;
+          padding: 10px;
+          font: inherit;
+          font-weight: 600;
+          color: #0b2a1f;
+          background: var(--accent);
+          border: 1px solid var(--accent);
+          border-radius: 6px;
+          cursor: pointer;
+        }
+        .submit:disabled { opacity: .6; cursor: wait; }
+        .back { display: block; margin-top: 16px; text-align: center; font-size: 13px; color: var(--muted); }
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+
+<main class="card">
+    <h1>CodeRoom</h1>
+    <p class="sub">Log in to create rooms. You do not need an account to join a room with an invite link.</p>
+
+    <div class="tabs" role="tablist">
+        <button class="tab" id="tabLogin" role="tab" aria-selected="true" type="button">Log in</button>
+        <button class="tab" id="tabRegister" role="tab" aria-selected="false" type="button">Sign up</button>
+    </div>
+
+    <form id="authForm" novalidate>
+        <div id="nameRow" hidden>
+            <label for="displayName">Display name</label>
+            <input id="displayName" type="text" maxlength="20" autocomplete="nickname">
+            <p class="hint">Shown to other people in rooms.</p>
+        </div>
+
+        <label for="email">Email</label>
+        <input id="email" type="email" autocomplete="email" required>
+
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" maxlength="72" required>
+        <p class="hint" id="passwordHint" hidden>At least 8 characters.</p>
+
+        <div id="inviteRow" hidden>
+            <label for="inviteCode">Invite code</label>
+            <input id="inviteCode" type="text" autocomplete="off">
+            <p class="hint">Sign-up is invite only. Ask the person who runs this site for a code.</p>
+        </div>
+
+        <p id="message" role="alert"></p>
+        <button class="submit" id="submitBtn" type="submit">Log in</button>
+    </form>
+
+    <a class="back" href="/">Back to the editor</a>
+</main>
+
+<script>
+    // Where to go after logging in. Only paths on this site are allowed (no links to other sites).
+    const nextParam = new URLSearchParams(location.search).get("next");
+    const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") && !nextParam.startsWith("/\\")
+      ? nextParam
+      : "/";
+
+    const tabLogin = document.getElementById("tabLogin");
+    const tabRegister = document.getElementById("tabRegister");
+    const form = document.getElementById("authForm");
+    const nameRow = document.getElementById("nameRow");
+    const inviteRow = document.getElementById("inviteRow");
+    const passwordHint = document.getElementById("passwordHint");
+    const passwordEl = document.getElementById("password");
+    const messageEl = document.getElementById("message");
+    const submitBtn = document.getElementById("submitBtn");
+
+    let mode = "login";             // "login" or "register"
+    let inviteOnly = false;         // the server can ask for an invite code to sign up
+
+    function readCookie(name) {
+      const match = document.cookie.split("; ").find((c) => c.startsWith(name + "="));
+      return match ? decodeURIComponent(match.slice(name.length + 1)) : "";
+    }
+
+    // Sends JSON to the server with the security token (the server's CSRF protection)
+    async function post(path, body) {
+      if (!readCookie("XSRF-TOKEN")) await fetch("/api/auth/me");   // this request makes the server set the token cookie
+
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-XSRF-TOKEN": readCookie("XSRF-TOKEN") },
+        body: JSON.stringify(body)
+      });
+      let data = {};
+      try { data = await res.json(); } catch (err) { /* the answer was not JSON */ }
+      return { ok: res.ok, status: res.status, data };
+    }
+
+    function setMode(newMode) {
+      mode = newMode;
+      const registering = mode === "register";
+
+      tabLogin.setAttribute("aria-selected", String(!registering));
+      tabRegister.setAttribute("aria-selected", String(registering));
+      nameRow.hidden = !registering;
+      passwordHint.hidden = !registering;
+      inviteRow.hidden = !(registering && inviteOnly);
+      passwordEl.autocomplete = registering ? "new-password" : "current-password";
+      submitBtn.textContent = registering ? "Create account" : "Log in";
+      messageEl.textContent = "";
+    }
+
+    tabLogin.addEventListener("click", () => setMode("login"));
+    tabRegister.addEventListener("click", () => setMode("register"));
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      messageEl.textContent = "";
+      submitBtn.disabled = true;
+
+      const body = { email: document.getElementById("email").value, password: passwordEl.value };
+      if (mode === "register") {
+        body.displayName = document.getElementById("displayName").value;
+        body.inviteCode = document.getElementById("inviteCode").value;
+      }
+
+      try {
+        const result = await post(mode === "register" ? "/api/auth/register" : "/api/auth/login", body);
+        if (result.ok) {
+          location.href = safeNext;
+          return;
+        }
+        messageEl.textContent = result.data.error
+          || `Something went wrong (code ${result.status}). Refresh the page and try again.`;
+      } catch (err) {
+        messageEl.textContent = "Could not reach the server.";
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    // When the page opens: skip the form if we are already logged in, and find out if sign-up needs a code
+    (async function start() {
+      try {
+        const me = await (await fetch("/api/auth/me")).json();
+        if (me.loggedIn) {
+          location.replace(safeNext);
+          return;
+        }
+        const config = await (await fetch("/api/config")).json();
+        inviteOnly = config.registrationMode === "invite";
+      } catch (err) {
+        messageEl.textContent = "Could not reach the server.";
+      }
+    })();
+</script>
+</body>
+</html>
