@@ -20,11 +20,16 @@ public class RoomController {
     private final RoomService roomService;
     private final EmailInviteService emailInviteService;
     private final RateLimiter rateLimiter;
+    private final RoomSocketHandler roomHandler;
 
-    public RoomController(RoomService roomService, EmailInviteService emailInviteService, RateLimiter rateLimiter) {
+    public RoomController(RoomService roomService,
+                          EmailInviteService emailInviteService,
+                          RateLimiter rateLimiter,
+                          RoomSocketHandler roomHandler) {
         this.roomService = roomService;
         this.emailInviteService = emailInviteService;
         this.rateLimiter = rateLimiter;
+        this.roomHandler = roomHandler;
     }
 
     // POST /api/rooms  ->  {"roomId":"x7k2m9","ownerKey":"..."}   (429 if this visitor creates too many)
@@ -36,7 +41,8 @@ public class RoomController {
         return ResponseEntity.ok(roomService.createRoom());
     }
 
-    // GET /api/rooms/x7k2m9?key=...  ->  200 {"role":"owner"}, 403 wrong or missing key, 404 no such room
+    // GET /api/rooms/x7k2m9?key=...
+    //   200 {"role":"owner"}  |  403 wrong or missing key  |  404 no such room  |  409 room is full
     @GetMapping("/{roomId}")
     public ResponseEntity<Map<String, String>> check(@PathVariable String roomId,
                                                      @RequestParam(required = false) String key,
@@ -50,6 +56,11 @@ public class RoomController {
         RoomService.Role role = roomService.roleFor(roomId, key);
         if (role == null) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
 
+        // NEW: a full room turns visitors away (the owner can always come in)
+        if (role != RoomService.Role.OWNER && roomHandler.isFull(roomId)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        }
+
         return ResponseEntity.ok(Map.of("role", role.name().toLowerCase()));
     }
 
@@ -60,6 +71,18 @@ public class RoomController {
         if (!roomService.exists(roomId)) return ResponseEntity.notFound().build();
 
         RoomService.ShareKeys keys = roomService.shareKeys(roomId, request.ownerKey());
+        if (keys == null) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+
+        return ResponseEntity.ok(keys);
+    }
+
+    // NEW: POST /api/rooms/x7k2m9/links/reset  with {"ownerKey":"..."}  ->  new keys, old links stop working
+    @PostMapping("/{roomId}/links/reset")
+    public ResponseEntity<RoomService.ShareKeys> resetLinks(@PathVariable String roomId,
+                                                            @RequestBody OwnerRequest request) {
+        if (!roomService.exists(roomId)) return ResponseEntity.notFound().build();
+
+        RoomService.ShareKeys keys = roomService.resetShareKeys(roomId, request.ownerKey());
         if (keys == null) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
 
         return ResponseEntity.ok(keys);

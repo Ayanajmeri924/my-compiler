@@ -23,8 +23,8 @@ public class RoomService {
     // Everything the server knows about one room
     private static class Room {
         final String ownerKey = randomString(22, KEY_CHARS);
-        final String editorKey = randomString(22, KEY_CHARS);
-        final String viewerKey = randomString(22, KEY_CHARS);
+        volatile String editorKey = randomString(22, KEY_CHARS);   // can be reset by the owner
+        volatile String viewerKey = randomString(22, KEY_CHARS);   // can be reset by the owner
         final Instant createdAt = Instant.now();
     }
 
@@ -63,6 +63,15 @@ public class RoomService {
     public ShareKeys shareKeys(String roomId, String ownerKey) {
         if (roleFor(roomId, ownerKey) != Role.OWNER) return null;
         Room room = rooms.get(roomId);
+        return new ShareKeys(room.editorKey, room.viewerKey);
+    }
+
+    // NEW: creates fresh invite keys, so every old link stops working (owner only, otherwise null)
+    public ShareKeys resetShareKeys(String roomId, String ownerKey) {
+        if (roleFor(roomId, ownerKey) != Role.OWNER) return null;
+        Room room = rooms.get(roomId);
+        room.editorKey = randomString(22, KEY_CHARS);
+        room.viewerKey = randomString(22, KEY_CHARS);
         return new ShareKeys(room.editorKey, room.viewerKey);
     }
 

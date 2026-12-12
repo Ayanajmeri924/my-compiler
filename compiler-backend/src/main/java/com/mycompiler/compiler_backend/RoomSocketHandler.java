@@ -1,5 +1,6 @@
 package com.mycompiler.compiler_backend;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -36,7 +37,11 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     private static final int MAX_CHAT_LENGTH = 1000;
     private static final int MAX_SIGNAL_LENGTH = 50_000;
 
+    // NEW (2b): more messages than this in one second means something is wrong
+    private static final int MAX_MESSAGES_PER_SECOND = 150;
+
     private final RoomService roomService;
+    private final int maxPeople;   // NEW (2b)
 
     // room id -> the live connections inside that room
     private final Map<String, Set<WebSocketSession>> rooms = new ConcurrentHashMap<>();
@@ -53,8 +58,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // Counts voice joins, so the list of people in voice is in the order they joined
     private final AtomicLong voiceCounter = new AtomicLong();
 
-    public RoomSocketHandler(RoomService roomService) {
+    public RoomSocketHandler(RoomService roomService,
+                             @Value("${app.max-people-per-room:15}") int maxPeople) {
         this.roomService = roomService;
+        this.maxPeople = maxPeople;
     }
 
     // Someone connects: ws://localhost:8080/ws?room=abc123&nick=Ayan&key=...
@@ -67,26 +74,35 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        // NEW (roles): the key decides who you are. A wrong or missing key means no entry.
+        // The key decides who you are. A wrong or missing key means no entry.
         RoomService.Role role = roomService.roleFor(roomId, param(session, "key"));
         if (role == null) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("No access"));
             return;
         }
 
-        String nick;
+        String nick = null;
         synchronized (joinLock) {
-            // If the name is already taken in this room, a number is added (Ayan -> Ayan2)
-            nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
-            session.getAttributes().put("roomId", roomId);
-            session.getAttributes().put("nick", nick);
-            session.getAttributes().put("role", role);   // NEW (roles)
-            session.getAttributes().put("color", pickColor(roomId));
-            rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+            // NEW (2b): a full room turns visitors away (the owner can always come in)
+            if (role != RoomService.Role.OWNER && isFull(roomId)) {
+                // nick stays null, we close below
+            } else {
+                // If the name is already taken in this room, a number is added (Ayan -> Ayan2)
+                nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
+                session.getAttributes().put("roomId", roomId);
+                session.getAttributes().put("nick", nick);
+                session.getAttributes().put("role", role);
+                session.getAttributes().put("color", pickColor(roomId));
+                rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+            }
+        }
+        if (nick == null) {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("Room is full"));
+            return;
         }
 
         // Tell the person their final nickname and their role
-        send(session, "you|" + nick + "|" + role.name().toLowerCase());   // NEW (roles): role added
+        send(session, "you|" + nick + "|" + role.name().toLowerCase());
 
         // Send the newcomer the list of files, then the text of each one
         Map<String, String> files = roomFiles.computeIfAbsent(roomId,
@@ -122,7 +138,13 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         String roomId = (String) session.getAttributes().get("roomId");
         if (roomId == null) return;
 
-        // NEW (roles): viewers can read, chat and talk, but their edits are ignored
+        // NEW (2b): flood guard
+        if (isFlooding(session)) {
+            closeQuietly(session, "Too many messages");
+            return;
+        }
+
+        // Viewers can read, chat and talk, but their edits are ignored
         RoomService.Role role = (RoomService.Role) session.getAttributes().get("role");
         boolean canEdit = role == RoomService.Role.OWNER || role == RoomService.Role.EDITOR;
 
@@ -141,7 +163,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 broadcast(roomId, "cursor|" + nick + "|" + payload, session);
             }
             case "code" -> {
-                if (!canEdit) return;   // NEW (roles)
+                if (!canEdit) return;
 
                 // payload = fileName|text   (a new file name creates the file)
                 int bar = payload.indexOf('|');
@@ -158,7 +180,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 broadcast(roomId, "code|" + name + "|" + text, session);
             }
             case "delfile" -> {
-                if (!canEdit) return;   // NEW (roles)
+                if (!canEdit) return;
 
                 Map<String, String> files = roomFiles.get(roomId);
                 // a room always keeps at least one file
@@ -202,13 +224,37 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 String data = payload.substring(bar + 1);
                 String from = (String) session.getAttributes().get("nick");
 
-                Set<WebSocketSession> members = rooms.get(roomId);
-                if (members == null) return;
-                for (WebSocketSession s : members) {
-                    if (to.equals(s.getAttributes().get("nick"))) {
-                        send(s, "signal|" + from + "|" + data);
-                    }
-                }
+                WebSocketSession target = findByNick(roomId, to);
+                if (target != null) send(target, "signal|" + from + "|" + data);
+            }
+            // NEW (2b): the owner changes someone's role while they are in the room.
+            // payload = nickname|editor   or   nickname|viewer
+            case "setrole" -> {
+                if (role != RoomService.Role.OWNER) return;   // only the owner can do this
+
+                int bar = payload.indexOf('|');
+                if (bar < 0) return;
+                String targetNick = payload.substring(0, bar);
+                String newRole = payload.substring(bar + 1);
+                if (!newRole.equals("editor") && !newRole.equals("viewer")) return;
+
+                WebSocketSession target = findByNick(roomId, targetNick);
+                if (target == null || target.getAttributes().get("role") == RoomService.Role.OWNER) return;
+
+                target.getAttributes().put("role",
+                        newRole.equals("editor") ? RoomService.Role.EDITOR : RoomService.Role.VIEWER);
+                send(target, "role|" + newRole);   // their page switches to read-only or editable
+                broadcastUsers(roomId);            // everyone's people list shows the new role
+            }
+            // NEW (2b): the owner removes someone from the room. payload = nickname
+            case "kick" -> {
+                if (role != RoomService.Role.OWNER) return;
+
+                WebSocketSession target = findByNick(roomId, payload);
+                if (target == null || target.getAttributes().get("role") == RoomService.Role.OWNER) return;
+
+                send(target, "kicked|");
+                closeQuietly(target, "Removed by the owner");
             }
             default -> { }   // ignore unknown messages
         }
@@ -229,6 +275,57 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             broadcastUsers(roomId);
             broadcast(roomId, "voicelist|" + voiceNames(roomId), null);
         }
+    }
+
+    // NEW (2b): is the room at its limit?
+    public boolean isFull(String roomId) {
+        Set<WebSocketSession> members = rooms.get(roomId);
+        return members != null && members.size() >= maxPeople;
+    }
+
+    // Is there a connected person with this nickname in this room?
+    public boolean hasMember(String roomId, String nick) {
+        return roomId != null && nick != null && findByNick(roomId, nick) != null;
+    }
+
+    // Send a text to everyone in the room except the person with this nickname
+    public void broadcastExceptNick(String roomId, String text, String exceptNick) {
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members == null) return;
+
+        for (WebSocketSession s : members) {
+            if (exceptNick == null || !exceptNick.equals(s.getAttributes().get("nick"))) {
+                send(s, text);
+            }
+        }
+    }
+
+    // NEW (2b): the connection of the person with this nickname (or null)
+    private WebSocketSession findByNick(String roomId, String nick) {
+        Set<WebSocketSession> members = rooms.get(roomId);
+        if (members == null || nick == null) return null;
+
+        for (WebSocketSession s : members) {
+            if (nick.equals(s.getAttributes().get("nick"))) return s;
+        }
+        return null;
+    }
+
+    // NEW (2b): counts messages in one-second windows
+    private boolean isFlooding(WebSocketSession session) {
+        long now = System.currentTimeMillis();
+        Map<String, Object> attributes = session.getAttributes();
+
+        Long windowStart = (Long) attributes.get("windowStart");
+        if (windowStart == null || now - windowStart >= 1000) {
+            attributes.put("windowStart", now);
+            attributes.put("messageCount", 1);
+            return false;
+        }
+
+        int count = (Integer) attributes.get("messageCount") + 1;
+        attributes.put("messageCount", count);
+        return count > MAX_MESSAGES_PER_SECOND;
     }
 
     // The nickname, or the nickname with a number added if someone in the room already has it
@@ -275,7 +372,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 .collect(Collectors.joining(","));
     }
 
-    // NEW (roles): each entry now also carries the role:  users|Ayan:0:owner,Sam:1:viewer
+    // Each entry carries the colour number and the role:  users|Ayan:0:owner,Sam:1:viewer
     private void broadcastUsers(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
@@ -296,35 +393,20 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             if (s != except) send(s, text);
         }
     }
-    // Is there a connected person with this nickname in this room?
-    public boolean hasMember(String roomId, String nick) {
-        if (roomId == null || nick == null) return false;
-        Set<WebSocketSession> members = rooms.get(roomId);
-        if (members == null) return false;
 
-        for (WebSocketSession s : members) {
-            if (nick.equals(s.getAttributes().get("nick"))) return true;
-        }
-        return false;
-    }
-
-    // Send a text to everyone in the room except the person with this nickname
-    public void broadcastExceptNick(String roomId, String text, String exceptNick) {
-        Set<WebSocketSession> members = rooms.get(roomId);
-        if (members == null) return;
-
-        for (WebSocketSession s : members) {
-            if (exceptNick == null || !exceptNick.equals(s.getAttributes().get("nick"))) {
-                send(s, text);
-            }
-        }
-    }
     private void send(WebSocketSession session, String text) {
         if (!session.isOpen()) return;
         try {
             synchronized (session) {   // a session must not send two things at once
                 session.sendMessage(new TextMessage(text));
             }
+        } catch (IOException ignored) { }
+    }
+
+    // NEW (2b): close a connection with a reason
+    private void closeQuietly(WebSocketSession session, String reason) {
+        try {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason(reason));
         } catch (IOException ignored) { }
     }
 

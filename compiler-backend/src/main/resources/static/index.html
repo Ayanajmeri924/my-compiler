@@ -267,6 +267,23 @@
         }
         .dlg-row input[type="email"] { font-family: inherit; }
         .dlg-status { min-height: 1.3em; margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+        dialog { max-height: calc(100vh - 32px); overflow-y: auto; }
+        .dlg-reset { align-items: center; margin-top: 8px; }
+        .dlg-sub { margin: 14px 0 6px; font-size: 14px; }
+        .people { list-style: none; margin: 0 0 8px; padding: 0; }
+        .person { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+        .person .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+        .person .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .person select {
+          padding: 2px 6px;
+          font: inherit;
+          font-size: 13px;
+          color: var(--text);
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        }
+        .person button { padding: 2px 8px; font-size: 13px; }
 
         /* Voice bar */
         #voiceBar {
@@ -405,6 +422,10 @@
         <input id="viewerLink" type="text" readonly>
         <button id="copyViewerBtn">Copy</button>
     </div>
+    <div class="dlg-row dlg-reset">
+        <button id="resetLinksBtn">Reset both links</button>
+        <span class="dlg-hint">The old links stop working. People already in the room stay.</span>
+    </div>
 
     <label for="inviteEmail">Invite by email <span class="dlg-hint">sends the link for the role you choose</span></label>
     <div class="dlg-row">
@@ -416,6 +437,10 @@
         <button id="sendInviteBtn">Send</button>
     </div>
     <p id="inviteStatus" class="dlg-status" role="status"></p>
+
+    <h3 class="dlg-sub">People in this room</h3>
+    <ul id="peopleList" class="people"></ul>
+    <p class="dlg-note">Removing someone does not stop them from coming back with the same link. To lock them out, also reset the links.</p>
 
     <div class="dlg-actions">
         <button id="shareCloseBtn">Close</button>
@@ -895,6 +920,7 @@
         editorLinkEl.value = `${base}?room=${roomId}&key=${keys.editorKey}`;
         viewerLinkEl.value = `${base}?room=${roomId}&key=${keys.viewerKey}`;
         inviteStatusEl.textContent = "";
+        renderPeople();
         shareDialog.showModal();
       } catch (err) {
         showBanner("Only the room owner can create invite links.");
@@ -942,6 +968,82 @@
     }
 
     sendInviteBtn.addEventListener("click", sendInvite);
+
+    /* ----- Owner controls: people, roles, remove, reset links ----- */
+
+    const peopleListEl = document.getElementById("peopleList");
+    let wasRemoved = false;   // set when the owner removes us, so we show the right message
+
+    // The list of people in the share dialog (only the owner can open that dialog)
+    function renderPeople() {
+      if (myRole !== "owner") return;
+      peopleListEl.replaceChildren();
+
+      for (const [name, role] of userRoles) {
+        const li = document.createElement("li");
+        li.className = "person";
+
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        dot.style.background = colorFor(name);
+
+        const label = document.createElement("span");
+        label.className = "pname";
+        label.textContent = name === nickname ? `${name} (you)` : name;
+
+        li.append(dot, label);
+
+        if (role === "owner") {
+          const tag = document.createElement("span");
+          tag.className = "dlg-hint";
+          tag.textContent = "owner";
+          li.appendChild(tag);
+        } else {
+          // Change this person's role while they are in the room
+          const select = document.createElement("select");
+          select.setAttribute("aria-label", `Role of ${name}`);
+          for (const option of ["editor", "viewer"]) {
+            const el = document.createElement("option");
+            el.value = option;
+            el.textContent = option === "editor" ? "Editor" : "Viewer";
+            select.appendChild(el);
+          }
+          select.value = role;
+          select.addEventListener("change", () => send(`setrole|${name}|${select.value}`));
+
+          const remove = document.createElement("button");
+          remove.textContent = "Remove";
+          remove.addEventListener("click", () => {
+            if (confirm(`Remove ${name} from the room?`)) send(`kick|${name}`);
+          });
+
+          li.append(select, remove);
+        }
+        peopleListEl.appendChild(li);
+      }
+    }
+
+    // Reset both links: the old ones stop working, and new ones are created
+    document.getElementById("resetLinksBtn").addEventListener("click", async () => {
+      if (!confirm("Reset both links? The old links will stop working. People already in the room stay.")) return;
+
+      try {
+        const res = await fetch(`${API_BASE}/rooms/${encodeURIComponent(roomId)}/links/reset`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ownerKey: roomKey })
+        });
+        if (!res.ok) throw new Error("Not allowed");
+        const keys = await res.json();
+
+        const base = location.href.split("#")[0].split("?")[0];
+        editorLinkEl.value = `${base}?room=${roomId}&key=${keys.editorKey}`;
+        viewerLinkEl.value = `${base}?room=${roomId}&key=${keys.viewerKey}`;
+        inviteStatusEl.textContent = "Links reset. Share the new ones.";
+      } catch (err) {
+        inviteStatusEl.textContent = "Could not reset the links.";
+      }
+    });
     inviteEmailEl.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -977,6 +1079,10 @@
         }
         if (res.status === 403) {
           showBanner("This room is private. Ask the room owner for an invite link.");
+          return;
+        }
+        if (res.status === 409) {
+          showBanner("This room is full. Please try again later.");
           return;
         }
         if (!res.ok) throw new Error("Bad response");
@@ -1023,7 +1129,7 @@
       };
 
       socket.onclose = () => {
-        showBanner("Disconnected from the room. Refresh the page to reconnect.");
+        if (!wasRemoved) showBanner("Disconnected from the room. Refresh the page to reconnect.");
         leaveVoice();
         usersEl.textContent = "";
         typingEl.textContent = "";
@@ -1105,6 +1211,19 @@
           if (!runSocket && shareId === watchedRun) appendOutput(`\n[Program finished with exit code ${code}]\n`);
           break;
         }
+        case "role": {   // the owner changed our role while we are in the room
+          myRole = payload;
+          roomInfo.textContent = `Room ${roomId}, you are ${nickname} (${myRole})`;
+          applyRole();
+          showBanner(myRole === "viewer"
+            ? "The room owner changed your role to viewer. You can read, but not edit or run code."
+            : "The room owner changed your role to editor. You can edit and run code now.");
+          break;
+        }
+        case "kicked":   // the owner removed us from the room
+          wasRemoved = true;
+          showBanner("The room owner removed you from this room.");
+          break;
         case "cursor": {
           const [nick, file, coords] = payload.split("|");
           showRemoteCursor(nick, file, coords);
@@ -1537,6 +1656,7 @@
         }
       }
       renderFileList();
+      renderPeople();   // keeps the owner's people list in the share dialog up to date
 
       // Someone joined or left, so send our position again: newcomers see us right away
       sendCursor();
@@ -1834,4 +1954,3 @@
 </script>
 </body>
 </html>
-
