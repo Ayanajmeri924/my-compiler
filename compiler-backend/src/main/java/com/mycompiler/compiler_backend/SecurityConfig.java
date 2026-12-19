@@ -43,7 +43,8 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
-                                                   SecurityContextRepository contextRepository) throws Exception {
+                                                   SecurityContextRepository contextRepository,
+                                                   OAuthSuccessHandler oAuthSuccessHandler) throws Exception {
         http
                 // Uses the allowed-origins setting from WebConfig
                 .cors(Customizer.withDefaults())
@@ -55,6 +56,12 @@ public class SecurityConfig {
                 .addFilterAfter(new CsrfCookieFilter(), BasicAuthenticationFilter.class)
 
                 .securityContext(context -> context.securityContextRepository(contextRepository))
+
+                // Sign in with Google. Our own handler turns the Google login into a normal CodeRoom login.
+                .oauth2Login(oauth -> oauth
+                        .loginPage("/login.html")
+                        .successHandler(oAuthSuccessHandler)
+                        .failureUrl("/login.html?error=google"))
 
                 .authorizeHttpRequests(auth -> auth
                         // creating a room needs a login. Everything else is protected in other ways

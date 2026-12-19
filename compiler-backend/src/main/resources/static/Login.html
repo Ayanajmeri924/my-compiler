@@ -79,6 +79,20 @@
         }
         .submit:disabled { opacity: .6; cursor: wait; }
         .back { display: block; margin-top: 16px; text-align: center; font-size: 13px; color: var(--muted); }
+        .or { display: flex; align-items: center; gap: 10px; margin: 18px 0 12px; font-size: 12px; color: var(--muted); }
+        .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+        .google {
+          display: block;
+          padding: 10px;
+          text-align: center;
+          text-decoration: none;
+          font-weight: 600;
+          color: var(--text);
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+        }
+        .google:hover { border-color: var(--muted); }
         [hidden] { display: none !important; }
     </style>
 </head>
@@ -117,6 +131,11 @@
         <button class="submit" id="submitBtn" type="submit">Log in</button>
     </form>
 
+    <div id="googleBlock" hidden>
+        <p class="or"><span>or</span></p>
+        <a class="google" id="googleBtn" href="/oauth2/authorization/google">Continue with Google</a>
+    </div>
+
     <a class="back" href="/">Back to the editor</a>
 </main>
 
@@ -136,6 +155,16 @@
     const passwordEl = document.getElementById("password");
     const messageEl = document.getElementById("message");
     const submitBtn = document.getElementById("submitBtn");
+    const googleBlock = document.getElementById("googleBlock");
+
+    // Before we leave for Google, remember where to come back to (the server reads this small cookie)
+    document.getElementById("googleBtn").addEventListener("click", () => {
+      document.cookie = "login_next=" + encodeURIComponent(safeNext) + "; path=/; max-age=300; samesite=lax";
+    });
+
+    if (new URLSearchParams(location.search).get("error") === "google") {
+      document.getElementById("message").textContent = "Google sign-in did not work. Please try again.";
+    }
 
     let mode = "login";             // "login" or "register"
     let inviteOnly = false;         // the server can ask for an invite code to sign up
@@ -212,11 +241,11 @@
         }
         const config = await (await fetch("/api/config")).json();
         inviteOnly = config.registrationMode === "invite";
+        googleBlock.hidden = !config.googleLogin;
       } catch (err) {
         messageEl.textContent = "Could not reach the server.";
       }
     })();
-
 </script>
 </body>
 </html>
