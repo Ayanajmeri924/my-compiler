@@ -2,7 +2,6 @@ package com.mycompiler.compiler_backend;
 
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.web.bind.annotation.*;
 
 import java.security.Principal;
@@ -44,27 +43,28 @@ public class RunController {
             return new StartResponse(null, "You are starting programs too fast. Please wait a moment.");
         }
 
+        String email = Identity.emailOf(principal);
         String roomId = null;
         String runner = null;
 
         if (request.roomId() != null && !request.roomId().isBlank()) {
-            // A run inside a room: only the owner and editors may run, and the room gets to watch
-            RoomService.Role role = roomService.roleFor(request.roomId(), request.key());
+            // A run inside a workspace: only the owner and editors may run, and everyone there gets to watch
+            RoomService.Role role = roomService.roleFor(request.roomId(), request.key(), email);
             if (role == null || role == RoomService.Role.VIEWER) {
-                return new StartResponse(null, "Only the owner and editors can run code in this room.");
+                return new StartResponse(null, "Only the owner and editors can run code in this workspace.");
             }
             if (!roomHandler.hasMember(request.roomId(), request.nickname())) {
-                return new StartResponse(null, "You are not connected to the room. Refresh the page and try again.");
+                return new StartResponse(null, "You are not connected to the workspace. Refresh the page and try again.");
             }
             roomId = request.roomId();
             runner = request.nickname();
         } else {
-            // Outside a room: it can be switched off, and it needs a login
+            // Outside a workspace: it can be switched off, and it needs a login
             if (!allowSoloRun) {
-                return new StartResponse(null, "Create or join a room to run code.");
+                return new StartResponse(null, "Create or join a workspace to run code.");
             }
-            if (principal == null || principal instanceof AnonymousAuthenticationToken) {
-                return new StartResponse(null, "Log in to run code outside a room.");
+            if (email == null) {
+                return new StartResponse(null, "Log in to run code outside a workspace.");
             }
         }
 

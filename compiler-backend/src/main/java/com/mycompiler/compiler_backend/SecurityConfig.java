@@ -63,10 +63,17 @@ public class SecurityConfig {
                         .successHandler(oAuthSuccessHandler)
                         .failureUrl("/login.html?error=google"))
 
+//                .authorizeHttpRequests(auth -> auth
+//                        // creating a room needs a login. Everything else is protected in other ways
+//                        // (room keys, roles, rate limits), so guests can still join with an invite link.
+//                        .requestMatchers(HttpMethod.POST, "/api/rooms").authenticated()
+//                        .anyRequest().permitAll())
                 .authorizeHttpRequests(auth -> auth
-                        // creating a room needs a login. Everything else is protected in other ways
-                        // (room keys, roles, rate limits), so guests can still join with an invite link.
-                        .requestMatchers(HttpMethod.POST, "/api/rooms").authenticated()
+                        // These need a login: creating a workspace, the owner tools (links, invitations),
+                        // your list of workspaces and deleting one. Guests only use invite links, which need no login.
+                        .requestMatchers(HttpMethod.POST, "/api/rooms", "/api/rooms/*/**").authenticated()
+                        .requestMatchers(HttpMethod.DELETE, "/api/rooms/*").authenticated()
+                        .requestMatchers("/api/my-rooms").authenticated()
                         .anyRequest().permitAll())
 
                 // "not logged in" answers with 401 instead of a login page

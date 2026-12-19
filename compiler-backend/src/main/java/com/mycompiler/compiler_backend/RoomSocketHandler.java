@@ -1,5 +1,8 @@
 package com.mycompiler.compiler_backend;
 
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
@@ -23,6 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -30,26 +36,31 @@ import java.util.stream.Collectors;
 @Component
 public class RoomSocketHandler extends TextWebSocketHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(RoomSocketHandler.class);
+
     private static final int MAX_FILES = 20;
     private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,40}\\.(java|py)$");
 
     private static final int MAX_CHAT_HISTORY = 100;
     private static final int MAX_CHAT_LENGTH = 1000;
     private static final int MAX_SIGNAL_LENGTH = 50_000;
-
-    // NEW (2b): more messages than this in one second means something is wrong
     private static final int MAX_MESSAGES_PER_SECOND = 150;
 
     private final RoomService roomService;
-    private final int maxPeople;   // NEW (2b)
+    private final RoomFileStore fileStore;   // NEW (14b)
+    private final int maxPeople;
 
     // room id -> the live connections inside that room
     private final Map<String, Set<WebSocketSession>> rooms = new ConcurrentHashMap<>();
 
-    // room id -> its files (file name -> text), kept so people who join late get them
+    // room id -> its files (name -> text). This is the working copy: it is loaded from the database
+    // when the first person arrives, and saved back a few seconds after changes.
     private final Map<String, Map<String, String>> roomFiles = new ConcurrentHashMap<>();
 
-    // room id -> the latest chat messages, each stored as  nickname|time|text
+    // NEW (14b): room id -> names of files that changed and still have to be saved
+    private final Map<String, Set<String>> dirtyFiles = new ConcurrentHashMap<>();
+
+    // room id -> the latest chat messages, each stored as  nickname|time|text (chat is not saved)
     private final Map<String, Deque<String>> roomChat = new ConcurrentHashMap<>();
 
     // Makes sure two people who join at the same moment get different names and colours
@@ -58,10 +69,27 @@ public class RoomSocketHandler extends TextWebSocketHandler {
     // Counts voice joins, so the list of people in voice is in the order they joined
     private final AtomicLong voiceCounter = new AtomicLong();
 
+    // NEW (14b): saves changed files every few seconds
+    private final ScheduledExecutorService saver = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "workspace-saver");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     public RoomSocketHandler(RoomService roomService,
+                             RoomFileStore fileStore,
                              @Value("${app.max-people-per-room:15}") int maxPeople) {
         this.roomService = roomService;
+        this.fileStore = fileStore;
         this.maxPeople = maxPeople;
+        saver.scheduleWithFixedDelay(this::saveAll, 3, 3, TimeUnit.SECONDS);
+    }
+
+    // When the server stops: save everything that is still waiting
+    @PreDestroy
+    public void shutdown() {
+        saveAll();
+        saver.shutdown();
     }
 
     // Someone connects: ws://localhost:8080/ws?room=abc123&nick=Ayan&key=...
@@ -70,43 +98,63 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         String roomId = param(session, "room");
 
         if (roomId == null || !roomService.exists(roomId)) {
-            session.close(CloseStatus.POLICY_VIOLATION.withReason("Room not found"));
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("Workspace not found"));
             return;
         }
 
-        // The key decides who you are. A wrong or missing key means no entry.
-        RoomService.Role role = roomService.roleFor(roomId, param(session, "key"));
+        // Who is this? The owner (logged in with the owner's account), or someone with an invite key.
+        String email = Identity.emailOf(session.getPrincipal());   // NEW (14b)
+        RoomService.Role role = roomService.roleFor(roomId, param(session, "key"), email);
         if (role == null) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("No access"));
             return;
         }
 
         String nick = null;
+        boolean loadFailed = false;
         synchronized (joinLock) {
-            // NEW (2b): a full room turns visitors away (the owner can always come in)
             if (role != RoomService.Role.OWNER && isFull(roomId)) {
-                // nick stays null, we close below
+                // full: nick stays null, we close below
             } else {
-                // If the name is already taken in this room, a number is added (Ayan -> Ayan2)
-                nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
-                session.getAttributes().put("roomId", roomId);
-                session.getAttributes().put("nick", nick);
-                session.getAttributes().put("role", role);
-                session.getAttributes().put("color", pickColor(roomId));
-                rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+                // NEW (14b): the first person to arrive loads the saved files from the database
+                try {
+                    roomFiles.computeIfAbsent(roomId, this::loadFiles);
+                } catch (RuntimeException e) {
+                    log.warn("Could not load workspace {}: {}", roomId, e.getMessage());
+                    loadFailed = true;
+                }
+
+                if (!loadFailed) {
+                    nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
+                    session.getAttributes().put("roomId", roomId);
+                    session.getAttributes().put("nick", nick);
+                    session.getAttributes().put("role", role);
+                    session.getAttributes().put("color", pickColor(roomId));
+                    rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
+                }
             }
         }
+        if (loadFailed) {
+            closeQuietly(session, "Could not load this workspace. Please try again.");
+            return;
+        }
         if (nick == null) {
-            session.close(CloseStatus.POLICY_VIOLATION.withReason("Room is full"));
+            closeQuietly(session, "Room is full");
             return;
         }
 
         // Tell the person their final nickname and their role
         send(session, "you|" + nick + "|" + role.name().toLowerCase());
 
+        // NEW (14b): the workspace name, which everyone sees
+        send(session, "name|" + roomService.nameOf(roomId));
+
         // Send the newcomer the list of files, then the text of each one
-        Map<String, String> files = roomFiles.computeIfAbsent(roomId,
-                k -> Collections.synchronizedMap(new LinkedHashMap<>()));
+        Map<String, String> files = roomFiles.get(roomId);
+        if (files == null) {   // the workspace was deleted at this very moment
+            closeQuietly(session, "Workspace not found");
+            return;
+        }
         Map<String, String> snapshot;
         synchronized (files) {
             snapshot = new LinkedHashMap<>(files);
@@ -138,7 +186,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         String roomId = (String) session.getAttributes().get("roomId");
         if (roomId == null) return;
 
-        // NEW (2b): flood guard
+        // Flood guard
         if (isFlooding(session)) {
             closeQuietly(session, "Too many messages");
             return;
@@ -172,11 +220,12 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 String text = payload.substring(bar + 1);
                 if (!FILE_NAME.matcher(name).matches()) return;
 
-                Map<String, String> files = roomFiles.computeIfAbsent(roomId,
-                        k -> Collections.synchronizedMap(new LinkedHashMap<>()));
+                Map<String, String> files = roomFiles.get(roomId);
+                if (files == null) return;
                 if (!files.containsKey(name) && files.size() >= MAX_FILES) return;
 
                 files.put(name, text);
+                markDirty(roomId, name);   // NEW (14b): it will be saved in a few seconds
                 broadcast(roomId, "code|" + name + "|" + text, session);
             }
             case "delfile" -> {
@@ -185,6 +234,13 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 Map<String, String> files = roomFiles.get(roomId);
                 // a room always keeps at least one file
                 if (files != null && files.size() > 1 && files.remove(payload) != null) {
+                    Set<String> dirty = dirtyFiles.get(roomId);   // NEW (14b): no need to save it any more
+                    if (dirty != null) dirty.remove(payload);
+                    try {
+                        fileStore.delete(roomId, payload);
+                    } catch (RuntimeException e) {
+                        log.warn("Could not delete {} of workspace {}: {}", payload, roomId, e.getMessage());
+                    }
                     broadcast(roomId, "delfile|" + payload, session);
                 }
             }
@@ -227,10 +283,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 WebSocketSession target = findByNick(roomId, to);
                 if (target != null) send(target, "signal|" + from + "|" + data);
             }
-            // NEW (2b): the owner changes someone's role while they are in the room.
+            // The owner changes someone's role while they are in the room.
             // payload = nickname|editor   or   nickname|viewer
             case "setrole" -> {
-                if (role != RoomService.Role.OWNER) return;   // only the owner can do this
+                if (role != RoomService.Role.OWNER) return;
 
                 int bar = payload.indexOf('|');
                 if (bar < 0) return;
@@ -243,10 +299,10 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
                 target.getAttributes().put("role",
                         newRole.equals("editor") ? RoomService.Role.EDITOR : RoomService.Role.VIEWER);
-                send(target, "role|" + newRole);   // their page switches to read-only or editable
-                broadcastUsers(roomId);            // everyone's people list shows the new role
+                send(target, "role|" + newRole);
+                broadcastUsers(roomId);
             }
-            // NEW (2b): the owner removes someone from the room. payload = nickname
+            // The owner removes someone from the room. payload = nickname
             case "kick" -> {
                 if (role != RoomService.Role.OWNER) return;
 
@@ -255,6 +311,16 @@ public class RoomSocketHandler extends TextWebSocketHandler {
 
                 send(target, "kicked|");
                 closeQuietly(target, "Removed by the owner");
+            }
+            // NEW (14b): the owner renames the workspace. payload = the new name
+            case "rename" -> {
+                if (role != RoomService.Role.OWNER) return;
+
+                String email = Identity.emailOf(session.getPrincipal());
+                String newName = roomService.rename(roomId, email, payload);   // saved in the database
+                if (newName != null) {
+                    broadcast(roomId, "name|" + newName, null);   // everyone sees the new name
+                }
             }
             default -> { }   // ignore unknown messages
         }
@@ -268,16 +334,98 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null) return;
 
-        members.remove(session);
-        if (members.isEmpty()) {
-            rooms.remove(roomId);   // the room's files and chat are kept, in case people come back
+        boolean nowEmpty;
+        synchronized (joinLock) {
+            members.remove(session);
+            nowEmpty = members.isEmpty();
+            if (nowEmpty) rooms.remove(roomId);
+        }
+
+        if (nowEmpty) {
+            // NEW (14b): the last person left: save everything, and free the memory
+            saveRoom(roomId);
+            evictIfIdle(roomId);
         } else {
             broadcastUsers(roomId);
             broadcast(roomId, "voicelist|" + voiceNames(roomId), null);
         }
     }
 
-    // NEW (2b): is the room at its limit?
+    // NEW (14b): the owner deleted the workspace: send everyone out and forget unsaved changes
+    public void closeRoom(String roomId) {
+        Set<WebSocketSession> members;
+        synchronized (joinLock) {
+            members = rooms.remove(roomId);
+            roomFiles.remove(roomId);
+            dirtyFiles.remove(roomId);
+            roomChat.remove(roomId);
+        }
+        if (members == null) return;
+
+        for (WebSocketSession s : members) {
+            send(s, "closed|");
+            closeQuietly(s, "Workspace deleted");
+        }
+    }
+
+    /* ---------- saving ---------- */
+
+    // The saved files of a workspace, as a working copy in memory
+    private Map<String, String> loadFiles(String roomId) {
+        return Collections.synchronizedMap(new LinkedHashMap<>(fileStore.load(roomId)));
+    }
+
+    private void markDirty(String roomId, String fileName) {
+        dirtyFiles.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(fileName);
+    }
+
+    // Writes the changed files of one workspace to the database
+    private void saveRoom(String roomId) {
+        Set<String> dirty = dirtyFiles.get(roomId);
+        Map<String, String> files = roomFiles.get(roomId);
+        if (dirty == null || files == null) return;
+
+        for (String name : new ArrayList<>(dirty)) {
+            dirty.remove(name);                 // if someone edits it again meanwhile, it is marked again
+            String content = files.get(name);
+            if (content == null) continue;      // the file was deleted in the meantime
+            try {
+                fileStore.save(roomId, name, content);
+            } catch (RuntimeException e) {
+                dirty.add(name);                // the database is not available: try again in a few seconds
+                log.warn("Could not save {} of workspace {}: {}", name, roomId, e.getMessage());
+            }
+        }
+    }
+
+    // Runs every few seconds
+    private void saveAll() {
+        try {
+            for (String roomId : new ArrayList<>(roomFiles.keySet())) {
+                saveRoom(roomId);
+                evictIfIdle(roomId);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Saving workspaces failed: {}", e.getMessage());
+        }
+    }
+
+    // Nobody is inside and everything is saved: drop the working copy from memory
+    private void evictIfIdle(String roomId) {
+        synchronized (joinLock) {
+            if (rooms.containsKey(roomId)) return;
+
+            Set<String> dirty = dirtyFiles.get(roomId);
+            if (dirty != null && !dirty.isEmpty()) return;
+
+            roomFiles.remove(roomId);
+            dirtyFiles.remove(roomId);
+        }
+    }
+
+    /* ---------- helpers ---------- */
+
+    // Is the room at its limit?
     public boolean isFull(String roomId) {
         Set<WebSocketSession> members = rooms.get(roomId);
         return members != null && members.size() >= maxPeople;
@@ -300,7 +448,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    // NEW (2b): the connection of the person with this nickname (or null)
+    // The connection of the person with this nickname (or null)
     private WebSocketSession findByNick(String roomId, String nick) {
         Set<WebSocketSession> members = rooms.get(roomId);
         if (members == null || nick == null) return null;
@@ -311,7 +459,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         return null;
     }
 
-    // NEW (2b): counts messages in one-second windows
+    // Counts messages in one-second windows
     private boolean isFlooding(WebSocketSession session) {
         long now = System.currentTimeMillis();
         Map<String, Object> attributes = session.getAttributes();
@@ -403,7 +551,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
         } catch (IOException ignored) { }
     }
 
-    // NEW (2b): close a connection with a reason
+    // Close a connection with a reason
     private void closeQuietly(WebSocketSession session, String reason) {
         try {
             session.close(CloseStatus.POLICY_VIOLATION.withReason(reason));

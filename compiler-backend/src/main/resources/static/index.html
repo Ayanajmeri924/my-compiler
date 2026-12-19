@@ -285,6 +285,14 @@
         }
         .person button { padding: 2px 8px; font-size: 13px; }
 
+        /* My workspaces list */
+        .ws { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+        .ws:last-child { border-bottom: none; }
+        .ws .ws-info { flex: 1; min-width: 0; }
+        .ws .ws-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ws .ws-date { font-size: 12px; color: var(--muted); }
+        .ws button { padding: 3px 10px; font-size: 13px; }
+
         /* Voice bar */
         #voiceBar {
           display: flex;
@@ -383,7 +391,8 @@
     </button>
     <span class="brand">CodeRoom</span>
     <span id="roomInfo" class="hint" hidden></span>
-    <button id="createRoomBtn">Create room</button>
+    <button id="createRoomBtn">New workspace</button>
+    <button id="myRoomsBtn" hidden>My workspaces</button>
     <button id="authBtn" title="Log in to create rooms">Log in</button>
     <button id="shareBtn" hidden>Share</button>
     <button id="soundBtn" class="icon-btn" aria-pressed="false" hidden>
@@ -407,9 +416,24 @@
 <!-- Chat pop-ups appear here (bottom right corner) -->
 <div id="toasts" role="status" aria-live="polite"></div>
 
+<!-- My workspaces: the list of saved workspaces of the logged-in person -->
+<dialog id="myRoomsDialog" aria-labelledby="myRoomsTitle">
+    <h2 id="myRoomsTitle">My workspaces</h2>
+    <div id="workspaceList"></div>
+    <div class="dlg-actions">
+        <button id="myRoomsCloseBtn">Close</button>
+    </div>
+</dialog>
+
 <!-- Share dialog: only the room owner can open it -->
 <dialog id="shareDialog" aria-labelledby="shareTitle">
-    <h2 id="shareTitle">Invite people</h2>
+    <h2 id="shareTitle">Share and manage</h2>
+
+    <label for="workspaceNameInput">Workspace name <span class="dlg-hint">everyone in the workspace sees this name</span></label>
+    <div class="dlg-row">
+        <input id="workspaceNameInput" type="text" maxlength="40">
+        <button id="saveNameBtn">Save</button>
+    </div>
     <p class="dlg-note">Anyone who opens a link joins with that role. Only you, the owner, can see and create these links.</p>
 
     <label for="editorLink">Editor link <span class="dlg-hint">can edit, create files and run code</span></label>
@@ -574,6 +598,11 @@
     const createRoomBtn = document.getElementById("createRoomBtn");
     const shareBtn = document.getElementById("shareBtn");
     const authBtn = document.getElementById("authBtn");
+    const myRoomsBtn = document.getElementById("myRoomsBtn");
+    const myRoomsDialog = document.getElementById("myRoomsDialog");
+    const workspaceListEl = document.getElementById("workspaceList");
+    const workspaceNameInput = document.getElementById("workspaceNameInput");
+    const saveNameBtn = document.getElementById("saveNameBtn");
     const shareDialog = document.getElementById("shareDialog");
     const editorLinkEl = document.getElementById("editorLink");
     const viewerLinkEl = document.getElementById("viewerLink");
@@ -917,6 +946,7 @@
         // the backend is not reachable: the rest of the page reports that
       }
       authBtn.textContent = currentUser ? "Log out" : "Log in";
+      myRoomsBtn.hidden = !currentUser;
       authBtn.title = currentUser ? `Signed in as ${currentUser.email}` : "Log in to create rooms";
       applyRole();   // updates the Run button (the server may have switched running off)
     }
@@ -941,7 +971,13 @@
         return;
       }
       try {
-        const res = await fetch(`${API_BASE}/rooms`, { method: "POST" });
+        const name = prompt("Name your workspace", "My project");
+        if (name === null) return;   // cancelled
+        const res = await fetch(`${API_BASE}/rooms`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name })
+        });
         if (res.status === 401) {
           goToLogin();
           return;
@@ -951,8 +987,10 @@
           return;
         }
         const data = await res.json();
-        // The owner key is a secret that proves we created this room. It stays in this browser only.
-        try { localStorage.setItem("ownerKey:" + data.roomId, data.ownerKey); } catch (e) { /* storage blocked */ }
+        if (!res.ok) {
+          showBanner(data.error || "Could not create the workspace.");
+          return;
+        }
         location.href = `${location.pathname}?room=${data.roomId}`;
       } catch (err) {
         showBanner("Could not create a room. Is the backend running on port 8080?");
@@ -988,6 +1026,7 @@
         viewerLinkEl.value = `${base}?room=${roomId}&key=${keys.viewerKey}`;
         inviteStatusEl.textContent = "";
         renderPeople();
+        workspaceNameInput.value = workspaceName;
         shareDialog.showModal();
       } catch (err) {
         showBanner("Only the room owner can create invite links.");
@@ -1035,6 +1074,96 @@
     }
 
     sendInviteBtn.addEventListener("click", sendInvite);
+
+    /* ----- Workspace name ----- */
+
+    let workspaceName = "";   // the name the owner gave this workspace. Everyone in it sees the same name.
+
+    // The header line, and the title of the browser tab
+    function updateRoomInfo() {
+      const name = workspaceName || "Workspace";
+      roomInfo.textContent = `${name} - ${nickname} (${myRole})`;
+      document.title = `${name} - CodeRoom`;
+    }
+
+    // The owner renames it: the server saves the new name and tells everybody
+    saveNameBtn.addEventListener("click", () => {
+      const name = workspaceNameInput.value.trim();
+      if (!name) return;
+      send("rename|" + name);
+      inviteStatusEl.textContent = "Name saved.";
+    });
+    workspaceNameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveNameBtn.click();
+      }
+    });
+
+    /* ----- My workspaces ----- */
+
+    async function loadMyWorkspaces() {
+      workspaceListEl.replaceChildren();
+
+      let list = [];
+      try {
+        const res = await fetch(`${API_BASE}/my-rooms`);
+        if (res.status === 401) {
+          goToLogin();
+          return;
+        }
+        list = await res.json();
+      } catch (err) {
+        workspaceListEl.textContent = "Could not load your workspaces.";
+        return;
+      }
+
+      if (list.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "dlg-note";
+        empty.textContent = "You have no workspaces yet. Press New workspace to make one.";
+        workspaceListEl.appendChild(empty);
+        return;
+      }
+
+      for (const room of list) {
+        const row = document.createElement("div");
+        row.className = "ws";
+
+        const info = document.createElement("div");
+        info.className = "ws-info";
+        const name = document.createElement("div");
+        name.className = "ws-name";
+        name.textContent = room.name;
+        const date = document.createElement("div");
+        date.className = "ws-date";
+        date.textContent = "Last edited " + new Date(room.updatedAt).toLocaleString();
+        info.append(name, date);
+
+        const open = document.createElement("button");
+        open.textContent = "Open";
+        open.addEventListener("click", () => {
+          location.href = `/?room=${encodeURIComponent(room.id)}`;
+        });
+
+        const remove = document.createElement("button");
+        remove.textContent = "Delete";
+        remove.addEventListener("click", async () => {
+          if (!confirm(`Delete "${room.name}" and all its files? This cannot be undone.`)) return;
+          try { await fetch(`${API_BASE}/rooms/${encodeURIComponent(room.id)}`, { method: "DELETE" }); } catch (err) { /* ignore */ }
+          loadMyWorkspaces();
+        });
+
+        row.append(info, open, remove);
+        workspaceListEl.appendChild(row);
+      }
+    }
+
+    myRoomsBtn.addEventListener("click", () => {
+      myRoomsDialog.showModal();
+      loadMyWorkspaces();
+    });
+    document.getElementById("myRoomsCloseBtn").addEventListener("click", () => myRoomsDialog.close());
 
     /* ----- Owner controls: people, roles, remove, reset links ----- */
 
@@ -1132,7 +1261,6 @@
       try {
         roomKey = linkKey
           || sessionStorage.getItem("joinKey:" + roomId)
-          || localStorage.getItem("ownerKey:" + roomId)
           || "";
       } catch (e) {
         roomKey = linkKey || "";
@@ -1141,11 +1269,11 @@
       try {
         const res = await fetch(`${API_BASE}/rooms/${encodeURIComponent(roomId)}?key=${encodeURIComponent(roomKey)}`);
         if (res.status === 404) {
-          showBanner(`Room "${roomId}" was not found. It may have expired. Create a new room to start again.`);
+          showBanner("This workspace was not found. It may have been deleted.");
           return;
         }
         if (res.status === 403) {
-          showBanner("This room is private. Ask the room owner for an invite link.");
+          showBanner("This workspace is private. If it is yours, log in. Otherwise ask the owner for an invite link.");
           return;
         }
         if (res.status === 409) {
@@ -1153,7 +1281,9 @@
           return;
         }
         if (!res.ok) throw new Error("Bad response");
-        myRole = (await res.json()).role;
+        const info = await res.json();
+        myRole = info.role;
+        workspaceName = info.name || "";
       } catch (err) {
         showBanner("Could not reach the backend. Is it running on port 8080?");
         return;
@@ -1162,7 +1292,7 @@
       const typed = (prompt("Choose a nickname", currentUser ? currentUser.displayName : "") || "").trim().slice(0, 20);
       nickname = typed || "Guest" + Math.floor(100 + Math.random() * 900);
 
-      roomInfo.textContent = `Room ${roomId}, you are ${nickname} (${myRole})`;
+      updateRoomInfo();
       roomInfo.hidden = false;
       applyRole();
       createRoomBtn.hidden = true;
@@ -1245,7 +1375,7 @@
           const [finalNick, role] = payload.split("|");
           nickname = finalNick;
           if (role) myRole = role;
-          roomInfo.textContent = `Room ${roomId}, you are ${nickname} (${myRole})`;
+          updateRoomInfo();
           applyRole();
           if (myRole === "viewer") {
             showBanner("You are viewing in read-only mode. Ask the room owner for an editor link if you want to edit.");
@@ -1280,7 +1410,7 @@
         }
         case "role": {   // the owner changed our role while we are in the room
           myRole = payload;
-          roomInfo.textContent = `Room ${roomId}, you are ${nickname} (${myRole})`;
+          updateRoomInfo();
           applyRole();
           showBanner(myRole === "viewer"
             ? "The room owner changed your role to viewer. You can read, but not edit or run code."
@@ -1290,6 +1420,15 @@
         case "kicked":   // the owner removed us from the room
           wasRemoved = true;
           showBanner("The room owner removed you from this room.");
+          break;
+        case "name":   // the workspace name (sent when we join, and again whenever the owner renames it)
+          workspaceName = payload;
+          updateRoomInfo();
+          workspaceNameInput.value = workspaceName;
+          break;
+        case "closed":   // the owner deleted the workspace
+          wasRemoved = true;
+          showBanner("The owner deleted this workspace.");
           break;
         case "cursor": {
           const [nick, file, coords] = payload.split("|");
