@@ -73,7 +73,8 @@ public class SecurityConfig {
                         // your list of workspaces and deleting one. Guests only use invite links, which need no login.
                         .requestMatchers(HttpMethod.POST, "/api/rooms", "/api/rooms/*/**").authenticated()
                         .requestMatchers(HttpMethod.DELETE, "/api/rooms/*").authenticated()
-                        .requestMatchers("/api/my-rooms").authenticated()
+//                        .requestMatchers("/api/my-rooms").authenticated()
+                        .requestMatchers("/api/my-rooms", "/api/shared-rooms").authenticated()
                         .anyRequest().permitAll())
 
                 // "not logged in" answers with 401 instead of a login page

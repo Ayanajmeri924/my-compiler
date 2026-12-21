@@ -49,7 +49,7 @@ public class RunController {
 
         if (request.roomId() != null && !request.roomId().isBlank()) {
             // A run inside a workspace: only the owner and editors may run, and everyone there gets to watch
-            RoomService.Role role = roomService.roleFor(request.roomId(), request.key(), email);
+            RoomService.Role role = roomService.roleFor(request.roomId(), email);
             if (role == null || role == RoomService.Role.VIEWER) {
                 return new StartResponse(null, "Only the owner and editors can run code in this workspace.");
             }

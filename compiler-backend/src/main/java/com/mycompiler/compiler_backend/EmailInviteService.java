@@ -82,7 +82,7 @@ public class EmailInviteService {
         }
 
         // The link is built here on the server, from our own setting
-        String link = publicUrl + "/?room=" + roomId + "&key=" + (editor ? keys.editorKey() : keys.viewerKey());
+        String link = publicUrl + "/workspace.html?room=" + roomId + "&key=" + (editor ? keys.editorKey() : keys.viewerKey());
         String roleText = editor
                 ? "an editor (you can edit the code, create files and run it)"
                 : "a viewer (you can read the code, chat and talk, but not edit it)";

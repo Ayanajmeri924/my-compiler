@@ -54,8 +54,8 @@ public class RoomController {
         return ResponseEntity.ok(Map.of("roomId", room.id(), "name", room.name()));
     }
 
-    // GET /api/rooms/x7k2m9?key=...
-    //   200 {"role":"owner","name":"My project"}  |  403 no access  |  404 no such workspace  |  409 full
+    // GET /api/rooms/x7k2m9?key=...   (the key is only needed the first time, from an invite link)
+    //   200 {"role":"owner","name":"..."}  |  401 not logged in  |  403 no access  |  404 no such workspace  |  409 full
     @GetMapping("/rooms/{roomId}")
     public ResponseEntity<Map<String, String>> check(@PathVariable String roomId,
                                                      @RequestParam(required = false) String key,
@@ -65,9 +65,13 @@ public class RoomController {
         if (!rateLimiter.allow("check-room", http.getRemoteAddr(), MAX_CHECKS_PER_MINUTE, 60_000L)) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
         }
+
+        String email = Identity.emailOf(principal);
+        if (email == null) return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         if (!roomService.exists(roomId)) return ResponseEntity.notFound().build();
 
-        RoomService.Role role = roomService.roleFor(roomId, key, Identity.emailOf(principal));
+        // The owner and saved members get in. A valid invite key turns a new person into a saved member.
+        RoomService.Role role = roomService.redeem(roomId, key, email);
         if (role == null) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
 
         // a full workspace turns visitors away (the owner can always come in)
@@ -78,7 +82,7 @@ public class RoomController {
         return ResponseEntity.ok(Map.of("role", role.name().toLowerCase(), "name", roomService.nameOf(roomId)));
     }
 
-    // GET /api/my-rooms  ->  the workspaces of the logged-in person, newest first
+    // GET /api/my-rooms  ->  the workspaces this person owns
     @GetMapping("/my-rooms")
     public ResponseEntity<List<RoomService.RoomInfo>> myRooms(Principal principal) {
         String email = Identity.emailOf(principal);
@@ -87,7 +91,26 @@ public class RoomController {
         return ResponseEntity.ok(roomService.roomsOf(email));
     }
 
-    // DELETE /api/rooms/x7k2m9  ->  deletes the workspace and its files (owner only)
+    // GET /api/shared-rooms  ->  the workspaces other people invited this person to
+    @GetMapping("/shared-rooms")
+    public ResponseEntity<List<RoomService.SharedRoomInfo>> sharedRooms(Principal principal) {
+        String email = Identity.emailOf(principal);
+        if (email == null) return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+
+        return ResponseEntity.ok(roomService.sharedWith(email));
+    }
+
+    // POST /api/rooms/x7k2m9/leave  ->  an invited person leaves the workspace
+    @PostMapping("/rooms/{roomId}/leave")
+    public ResponseEntity<Void> leave(@PathVariable String roomId, Principal principal) {
+        String email = Identity.emailOf(principal);
+        if (email == null) return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+
+        roomService.leave(roomId, email);
+        return ResponseEntity.ok().build();
+    }
+
+    // DELETE /api/rooms/x7k2m9  ->  deletes the workspace, its files and its members (owner only)
     @DeleteMapping("/rooms/{roomId}")
     public ResponseEntity<Void> delete(@PathVariable String roomId, Principal principal) {
         String email = Identity.emailOf(principal);
@@ -127,7 +150,7 @@ public class RoomController {
     public ResponseEntity<Map<String, String>> inviteByEmail(@PathVariable String roomId,
                                                              @RequestBody EmailInviteRequest request,
                                                              Principal principal) {
-        // the second value is now the owner's email (EmailInviteService hands it on to shareKeys)
+        // the second value is the owner's email (EmailInviteService hands it on to shareKeys)
         EmailInviteService.Result result =
                 emailInviteService.send(roomId, Identity.emailOf(principal), request.email(), request.role());
         return ResponseEntity.status(result.status()).body(Map.of("message", result.message()));

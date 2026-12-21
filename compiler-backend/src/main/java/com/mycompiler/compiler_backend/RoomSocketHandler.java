@@ -102,9 +102,9 @@ public class RoomSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        // Who is this? The owner (logged in with the owner's account), or someone with an invite key.
-        String email = Identity.emailOf(session.getPrincipal());   // NEW (14b)
-        RoomService.Role role = roomService.roleFor(roomId, param(session, "key"), email);
+        // Who is this? Only logged-in people who own the workspace or were invited to it.
+        String email = Identity.emailOf(session.getPrincipal());
+        RoomService.Role role = email == null ? null : roomService.roleFor(roomId, email);
         if (role == null) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("No access"));
             return;
@@ -128,6 +128,7 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                     nick = uniqueNick(roomId, cleanNick(param(session, "nick")));
                     session.getAttributes().put("roomId", roomId);
                     session.getAttributes().put("nick", nick);
+                    session.getAttributes().put("email", email);
                     session.getAttributes().put("role", role);
                     session.getAttributes().put("color", pickColor(roomId));
                     rooms.computeIfAbsent(roomId, k -> ConcurrentHashMap.newKeySet()).add(session);
@@ -297,6 +298,11 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 WebSocketSession target = findByNick(roomId, targetNick);
                 if (target == null || target.getAttributes().get("role") == RoomService.Role.OWNER) return;
 
+                // the new role is saved, so it stays when the person comes back
+                String targetEmail = (String) target.getAttributes().get("email");
+                String ownerEmail = Identity.emailOf(session.getPrincipal());
+                if (!roomService.setMemberRole(roomId, ownerEmail, targetEmail, newRole)) return;
+
                 target.getAttributes().put("role",
                         newRole.equals("editor") ? RoomService.Role.EDITOR : RoomService.Role.VIEWER);
                 send(target, "role|" + newRole);
@@ -309,6 +315,9 @@ public class RoomSocketHandler extends TextWebSocketHandler {
                 WebSocketSession target = findByNick(roomId, payload);
                 if (target == null || target.getAttributes().get("role") == RoomService.Role.OWNER) return;
 
+                // the person loses their access for good (they would need a new invite link)
+                roomService.removeMember(roomId, Identity.emailOf(session.getPrincipal()),
+                        (String) target.getAttributes().get("email"));
                 send(target, "kicked|");
                 closeQuietly(target, "Removed by the owner");
             }
